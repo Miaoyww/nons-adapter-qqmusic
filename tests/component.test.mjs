@@ -344,14 +344,14 @@ async function component({
       }
       if (url.hostname === 'u.y.qq.com') {
         const sent = JSON.parse(new TextDecoder().decode(request.body))
+        const kinds = ['song', 'singer', 'album', 'songlist']
+        const values = [
+          fixtureTrack,
+          { singerMID: 'ArtistMID', singerName: 'Artist' },
+          { albumMID: 'AlbumMID', albumName: 'Album' },
+          { dissid: 123, dissname: 'Playlist', imgurl: playlistCover }
+        ]
         if (sent.request?.method === 'DoSearchForQQMusicDesktop') {
-          const kinds = ['song', 'singer', 'album', 'songlist']
-          const values = [
-            fixtureTrack,
-            { singerMID: 'ArtistMID', singerName: 'Artist' },
-            { albumMID: 'AlbumMID', albumName: 'Album' },
-            { dissid: 123, dissname: 'Playlist', imgurl: playlistCover }
-          ]
           body = {
             code: 0,
             request: {
@@ -367,8 +367,25 @@ async function component({
             }
           }
         }
+        if (sent.request?.method === 'DoSearchForQQMusicMobile') {
+          const mobileKinds = ['item_song', 'singer', 'item_album', 'item_songlist']
+          body = {
+            code: 0,
+            request: {
+              code: 0,
+              data: {
+                body: {
+                  [mobileKinds[sent.request.param.search_type]]: [
+                    values[sent.request.param.search_type]
+                  ]
+                },
+                meta: { sum: 100 }
+              }
+            }
+          }
+        }
         if (
-          (sent.request?.method === 'DoSearchForQQMusicLite' ||
+          (sent.request?.method === 'DoSearchForQQMusicMobile' ||
             (rejectDesktopSearch && sent.request?.method === 'DoSearchForQQMusicDesktop')) &&
           searchCalls++ < searchRejections
         )
@@ -797,6 +814,7 @@ for (const searchFailureLevel of ['root', 'request'])
       assert.equal(fixture.requests.length, 2)
       const [first, retry] = fixture.requests.map((value) => JSON.parse(new TextDecoder().decode(value.body)))
       assert.ok(first.comm)
+      assert.equal(first.request.method, 'DoSearchForQQMusicMobile')
       assert.equal(retry.comm, undefined)
       assert.equal(retry.request.method, 'DoSearchForQQMusicDesktop')
       for (const key of ['query', 'search_type', 'num_per_page', 'page_num'])
@@ -815,7 +833,7 @@ for (const [kind, expected] of [
   ['album', 'AlbumMID'],
   ['playlist', '123']
 ])
-  test(`actual Component recovers rejected Lite ${kind} search through Desktop while preserving its page`, async () => {
+  test(`actual Component recovers rejected Mobile ${kind} search through Desktop while preserving its page`, async () => {
     const fixture = await component({ searchRejections: 2 })
     try {
       const scope = JSON.stringify(['search', kind, '烂泥'])
@@ -860,7 +878,10 @@ for (const [searchFailureCode, attempts] of [
         page: { limit: 5, cursor: null }
       })
       assert.equal(response.status, 'error')
-      assert.equal(response.data.code, 'sourceUnavailable')
+      assert.equal(
+        response.data.code,
+        searchFailureCode === 2001 ? 'rateLimited' : 'sourceUnavailable'
+      )
       assert.equal(fixture.requests.length, attempts)
       assert.equal(fixture.diagnostics.at(-1).stage, `rpc.upstream-${searchFailureCode}`)
     } finally {

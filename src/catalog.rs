@@ -56,7 +56,7 @@ pub fn rpc(
         json!({"comm":{"ct":11,"cv":"1003006","v":"1003006","tmeAppID":"qqmusiclight","uid":"0","udid":"0"},"request":{"module":module,"method":method,"param":&param}}),
     )?;
     let desktop = module == "music.search.SearchCgiService"
-        && method == "DoSearchForQQMusicLite"
+        && method == "DoSearchForQQMusicMobile"
         && (body["code"] == 2001 || body["code"] == 0 && body["request"]["code"] == 2001);
     if desktop {
         host.diagnostic("search.retry-desktop", "UpstreamRejected", "upstream-2001");
@@ -83,7 +83,12 @@ pub fn rpc(
             .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
             .map(|n| format!("rpc.upstream-{n}"))
             .unwrap_or_else(|| "rpc.upstream".into());
-        return Err(Error::new("sourceUnavailable", &stage));
+        let error = if crate::model::safe_integer(code) == Some(2001) {
+            Error::new("rateLimited", &stage)
+        } else {
+            Error::new("sourceUnavailable", &stage)
+        };
+        return Err(error);
     }
     let mut data = body["request"]["data"].clone();
     if desktop {
@@ -400,8 +405,8 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
             host,
             auth,
             "music.search.SearchCgiService",
-            "DoSearchForQQMusicLite",
-            json!({"query":request["keyword"],"search_type":search_type,"num_per_page":state.limit,"page_num":state.offset/state.limit+1,"highlight":0,"nqc_flag":0,"page_id":1,"grp":1,"remoteplace":"search.android.keyboard","search_id":search_id}),
+            "DoSearchForQQMusicMobile",
+            json!({"searchid":search_id,"query":request["keyword"],"search_type":search_type,"num_per_page":state.limit,"page_num":state.offset/state.limit+1,"highlight":false,"grp":true,"selectors":{},"vec_selectors":[]}),
             false,
         )?;
         let values = items(&data["body"][key]);

@@ -2,7 +2,7 @@ use crate::{Adapter, Error, Event, Host, Response, Result as AdapterResult};
 use std::cell::RefCell;
 
 wit_bindgen::generate!({
-    path: ["../../plugins/wit", "../../packages/adapter-host/wit", "interfaces/wasi-clocks", "interfaces/wasi-random"],
+    path: ["interfaces/host.wit", "interfaces/plugin.wit", "interfaces/wasi-clocks", "interfaces/wasi-random"],
     inline: "package nons:qqmusic; world adapter { import nons:host/transport@1.1.0; import nons:plugin/host@1.0.0; import wasi:clocks/wall-clock@0.2.0; import wasi:random/random@0.2.0; export initialize: func() -> result<_, string>; export shutdown: func() -> result<_, string>; export call: func(method: string, args: string) -> result<string, string>; }",
     world: "nons:qqmusic/adapter",
     generate_all,

@@ -69,6 +69,64 @@ pub fn image(value: &Value) -> Value {
     let url = text(value);
     json!({"original":url,"small":url,"normal":url,"large":url,"exlarge":url})
 }
+pub fn empty_cover() -> Value {
+    image(&Value::Null)
+}
+fn reference_cover(reference: String) -> Value {
+    if reference.trim().is_empty() {
+        empty_cover()
+    } else {
+        json!({"reference":reference})
+    }
+}
+pub fn artwork_reference(mid: &str, kind: &str) -> Value {
+    if !alphanumeric(mid) {
+        return empty_cover();
+    }
+    reference_cover(format!("{kind}:{mid}"))
+}
+pub fn image_reference(value: &Value) -> Value {
+    let url = text(value);
+    if url.trim().is_empty() {
+        empty_cover()
+    } else {
+        reference_cover(format!("url:{url}"))
+    }
+}
+pub fn resolve_cover_url(reference: &str, size: &str) -> Option<String> {
+    let pixels = match size {
+        "small" => 150,
+        "normal" => 300,
+        "large" => 500,
+        "exlarge" | "original" => 800,
+        _ => return None,
+    };
+    if let Some(mid) = reference.strip_prefix("album:") {
+        return alphanumeric(mid).then(|| {
+            format!("https://y.gtimg.cn/music/photo_new/T002R{pixels}x{pixels}M000{mid}.jpg")
+        });
+    }
+    if let Some(mid) = reference.strip_prefix("artist:") {
+        return alphanumeric(mid).then(|| {
+            format!("https://y.gtimg.cn/music/photo_new/T001R{pixels}x{pixels}M000{mid}.jpg")
+        });
+    }
+    reference
+        .strip_prefix("url:")
+        .filter(|url| !url.trim().is_empty())
+        .map(str::to_owned)
+}
+pub fn resolve_cover(request: &Value) -> Result<Value> {
+    let reference = request["reference"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 2048)
+        .ok_or_else(|| Error::new("invalidData", "cover.reference"))?;
+    let size = request["size"].as_str().unwrap_or("original");
+    let url = resolve_cover_url(reference, size)
+        .ok_or_else(|| Error::new("invalidData", "cover.reference"))?;
+    Ok(json!({"url":url,"headers":[]}))
+}
 pub fn artwork(mid: &str, kind: &str) -> Value {
     if !alphanumeric(mid) {
         return image(&Value::Null);
@@ -144,7 +202,7 @@ pub fn track(value: &Value, unavailable: Option<&str>) -> Result<Value> {
     if let Some(id) = numeric {
         identifiers.push(json!({"kind":"song-id","id":id.to_string()}));
     }
-    let mut result = json!({"reference":reference("track",&id),"title":text(first(song,&["title","name","songname"])),"aliases":if text(&song["subtitle"]).is_empty() {vec![]} else {vec![text(&song["subtitle"])]},"artist":artists.iter().map(|v| text(&v["name"])).collect::<Vec<_>>().join(" / "),"artists":artists,"album":text(if song["album"]["name"].is_null(){ &song["albumname"] }else{ &song["album"]["name"] }),"albumReference":if album_mid.is_empty(){Value::Null}else{reference("album",&album_mid)},"durationMs":json_number((number(&song["interval"]).unwrap_or(0.0)*1000.0).round().max(0.0)),"cover":artwork(&album_mid,"album"),"lyricIdentifiers":identifiers,"associations":[]});
+    let mut result = json!({"reference":reference("track",&id),"title":text(first(song,&["title","name","songname"])),"aliases":if text(&song["subtitle"]).is_empty() {vec![]} else {vec![text(&song["subtitle"])]},"artist":artists.iter().map(|v| text(&v["name"])).collect::<Vec<_>>().join(" / "),"artists":artists,"album":text(if song["album"]["name"].is_null(){ &song["albumname"] }else{ &song["album"]["name"] }),"albumReference":if album_mid.is_empty(){Value::Null}else{reference("album",&album_mid)},"durationMs":json_number((number(&song["interval"]).unwrap_or(0.0)*1000.0).round().max(0.0)),"cover":artwork_reference(&album_mid,"album"),"lyricIdentifiers":identifiers,"associations":[]});
     if let Some(reason) = unavailable {
         result["unavailableReason"] = json!(reason);
     }
@@ -206,7 +264,7 @@ pub fn entity(value: &Value, kind: &str) -> Result<Value> {
         text(first(value, &["desc", "subtitle"]))
     };
     Ok(
-        json!({"reference":reference(kind,&id),"name":text(first(value,&["name","title","dirName","dissname","albumName","singerName","singer_name"])),"cover":if kind=="playlist"{image(first(value,&["bigpicUrl","picUrl","logo","cover","picurl"]))}else{artwork(&id,kind)},"subtitle":subtitle,"trackCount":json_number(number(first(value,&["songnum","songNum","song_count","total_song_num","total_song"])).unwrap_or(0.0).max(0.0)),"creator":value["ownerAccount"],"liked":false,"playCount":null,"publishedAt":published_at(first(value,&["publishDate","publish_date","aDate"])),"artists":credits(&value["singer"])}),
+        json!({"reference":reference(kind,&id),"name":text(first(value,&["name","title","dirName","dissname","albumName","singerName","singer_name"])),"cover":if kind=="playlist"{image_reference(first(value,&["bigpicUrl","picUrl","logo","cover","picurl"]))}else{artwork_reference(&id,kind)},"subtitle":subtitle,"trackCount":json_number(number(first(value,&["songnum","songNum","song_count","total_song_num","total_song"])).unwrap_or(0.0).max(0.0)),"creator":value["ownerAccount"],"liked":false,"playCount":null,"publishedAt":published_at(first(value,&["publishDate","publish_date","aDate"])),"artists":credits(&value["singer"])}),
     )
 }
 pub struct Page {

@@ -6,7 +6,9 @@ import { spawnSync } from 'node:child_process'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const root = resolve(project, '../..')
+const root = process.env.NONS_ROOT
+  ? resolve(process.env.NONS_ROOT)
+  : resolve(project, '../../../Nons')
 const tools = resolve(root, 'packages/wasm-crypto/node_modules/@bytecodealliance')
 const output = resolve(root, '.local/qq-component-tests')
 await mkdir(output, { recursive: true })
@@ -789,7 +791,14 @@ test('playlist covers keep private IP, port and URL credentials', async () => {
       page: { limit: 5, cursor: null }
     })
     assert.equal(response.status, 'ok', JSON.stringify(response))
-    assert.equal(response.data.data.items[0].cover.original, cover)
+    assert.equal(response.data.data.items[0].cover.reference, `url:${cover}`)
+    const resolved = fixture.call('music.resolve-cover', {
+      reference: response.data.data.items[0].cover.reference,
+      size: 'normal'
+    })
+    assert.equal(resolved.status, 'ok', JSON.stringify(resolved))
+    assert.equal(resolved.data.url, cover)
+    assert.deepEqual(resolved.data.headers, [])
   } finally {
     fixture.instance.shutdown()
   }
@@ -1197,7 +1206,10 @@ test('private owned playlists use authenticated read and keep uniform artwork', 
       fixture.call('music.account', { operation: 'profile' }).data.data.reference
     )
     assert.equal(lists.data.data.items[0].subtitle, '测试账号')
-    assert.equal(lists.data.data.items[0].cover.original, 'https://y.gtimg.cn/private.jpg')
+    assert.equal(
+      lists.data.data.items[0].cover.reference,
+      'url:https://y.gtimg.cn/private.jpg'
+    )
     const songs = fixture.call('music.business', {
       operation: 'tracks',
       entity: { source: 'qqmusic', kind: 'playlist', id: '123' },
@@ -1290,16 +1302,16 @@ test('playlist repairs missing MID by numeric song ID and retains unavailable so
   }
 })
 
-test('manifest and descriptor use contract 2 without legacy network host lists', async () => {
+test('manifest and descriptor use the current contract without legacy network host lists', async () => {
   const manifest = JSON.parse(await readFile(resolve(project, 'manifest.json'), 'utf8'))
-  assert.equal(manifest.descriptor.contractVersion, 2)
+  assert.equal(manifest.descriptor.contractVersion, 3)
   assert.ok(!('coverHosts' in manifest.descriptor))
   assert.ok(!('httpHosts' in manifest.permissions))
   assert.ok(!('websocketHosts' in manifest.permissions))
   const fixture = await component()
   try {
     const descriptor = fixture.call('music.descriptor', null).data
-    assert.equal(descriptor.contractVersion, 2)
+    assert.equal(descriptor.contractVersion, 3)
     assert.ok(!('coverHosts' in descriptor))
   } finally {
     fixture.instance.shutdown()
@@ -1317,7 +1329,7 @@ test('readonly favorites enumerate the liked playlist through favorites paging w
   })
   try {
     const descriptor = fixture.call('music.descriptor', null).data
-    assert.equal(descriptor.contractVersion, 2)
+    assert.equal(descriptor.contractVersion, 3)
     assert.ok(!('coverHosts' in descriptor))
     assert.ok(descriptor.capabilities.includes('favoritesRead'))
     assert.ok(!descriptor.capabilities.includes('favorites'))

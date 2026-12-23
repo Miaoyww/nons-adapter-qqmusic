@@ -141,6 +141,7 @@ impl Adapter {
                 Ok(Value::Null)
             }
             "music.read-track" => catalog::read_track(host, &mut self.auth, request),
+            "music.resolve-cover" => model::resolve_cover(request),
             "music.business" => catalog::business(host, &mut self.auth, request),
             "music.account" => self.auth.account(host, request),
             "music.resolve-playback" => catalog::resolve_playback(host, &mut self.auth, request),

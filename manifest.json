@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
+  "version": "1.1.1",
   "authors": [{ "name": "Miaoyww" }],
-  "repository": "https://github.com/Miaoyww/nsa-qqmusic",
+  "repository": "https://github.com/Miaoyww/nons-adapter-qqmusic",
   "descriptor": {
     "source": "qqmusic",
     "displayName": "QQ 音乐",

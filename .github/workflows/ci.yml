@@ -12,6 +12,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      NONS_ROOT: ${{ github.workspace }}/workspace
     steps:
       - name: Checkout Nons workspace
         uses: actions/checkout@v4

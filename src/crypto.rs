@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
 use rand_core::SeedableRng;
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -54,6 +55,34 @@ pub fn md5_hex(data: &[u8]) -> String {
 }
 pub fn sha256(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
+}
+pub fn sha1_hex(data: &[u8]) -> String {
+    hex(&Sha1::digest(data))
+}
+pub fn zzc_sign(payload: &[u8]) -> String {
+    const PREFIX: [usize; 7] = [23, 14, 6, 36, 16, 7, 19];
+    const SUFFIX: [usize; 8] = [16, 1, 32, 12, 19, 27, 8, 5];
+    const MASK: [u8; 20] = [
+        89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121,
+        179,
+    ];
+    let hash = sha1_hex(payload).to_ascii_uppercase();
+    let bytes = hash.as_bytes();
+    let mut sign = String::from("zzc");
+    for index in PREFIX {
+        sign.push(bytes[index] as char);
+    }
+    let scrambled: Vec<u8> = (0..MASK.len())
+        .map(|index| {
+            let pair = u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).unwrap_or(0);
+            MASK[index] ^ pair
+        })
+        .collect();
+    sign.push_str(&b64(&scrambled).replace(['/', '+', '='], ""));
+    for index in SUFFIX {
+        sign.push(bytes[index] as char);
+    }
+    sign.to_ascii_lowercase()
 }
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let key = Zeroizing::new(key.to_vec());

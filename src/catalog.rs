@@ -1,4 +1,4 @@
-use crate::{auth::Auth, model::*, Error, Host, Result};
+use crate::{auth::Auth, device, model::*, Error, Host, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -15,30 +15,107 @@ fn merge(left: &Value, right: &Value) -> Value {
     }
     Value::Object(result)
 }
-fn send(host: &impl Host, body: Value) -> Result<Value> {
+const MUSICU: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
+const MUSICS: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
+const SEARCH_BACKOFF_KEY: &str = "search-backoff";
+const SEARCH_BACKOFF_MS: u64 = 30_000;
+
+fn search_id(host: &impl Host) -> Result<String> {
+    let bytes = host.random(16)?;
+    if bytes.len() != 16 {
+        return Err(Error::new("invalidData", "search.random"));
+    }
+    let mut group_bytes = [0u8; 8];
+    let mut random_bytes = [0u8; 8];
+    group_bytes.copy_from_slice(&bytes[..8]);
+    random_bytes.copy_from_slice(&bytes[8..]);
+    let group = u64::from_le_bytes(group_bytes) % 20 + 1;
+    let random = u64::from_le_bytes(random_bytes) % 4_194_305;
+    let today = host.now_ms() % 86_400_000;
+    Ok(group
+        .saturating_mul(18_014_398_509_481_984)
+        .saturating_add(random.saturating_mul(4_294_967_296))
+        .saturating_add(today)
+        .to_string())
+}
+fn post(host: &impl Host, device: &Value, signed: bool, body: &Value) -> Result<Value> {
+    let text = body.to_string();
+    let url = if signed {
+        format!(
+            "{MUSICS}?_={}&sign={}",
+            host.now_ms(),
+            crate::crypto::zzc_sign(text.as_bytes())
+        )
+    } else {
+        MUSICU.to_owned()
+    };
     let response = host.http(
         "POST",
-        "https://u.y.qq.com/cgi-bin/musicu.fcg",
+        &url,
         vec![
             ("Content-Type".into(), "application/json".into()),
             ("Cookie".into(), "tmeLoginType=-1;".into()),
-            ("User-Agent".into(), "okhttp/3.14.9".into()),
+            ("User-Agent".into(), device::user_agent(device)),
         ],
-        body.to_string().into_bytes(),
+        text.into_bytes(),
         true,
         0,
     )?;
     if !(200..300).contains(&response.status) {
-        return Err(Error::new(
+        let error = Error::new(
             if response.status == 429 {
                 "rateLimited"
             } else {
                 "network"
             },
             "catalog.validation",
-        ));
+        );
+        return Err(if response.status == 429 {
+            error.retry_after(SEARCH_BACKOFF_MS)
+        } else {
+            error
+        });
     }
     serde_json::from_slice(&response.body).map_err(|_| Error::new("invalidData", "rpc.json"))
+}
+fn anonymous(host: &impl Host, module: &str, method: &str, param: &Value) -> Result<Value> {
+    let mut identity = crate::device::ensure(host)?;
+    crate::device::cached_session(host, &mut identity)?;
+    let overrides = if module == "music.search.SearchCgiService" {
+        json!({"tmeAppID":"qqmusiclight","cv":"1003006","v":"1003006"})
+    } else {
+        json!({})
+    };
+    let body = json!({
+        "comm": crate::device::comm(&identity, None, &overrides),
+        "request": {"module": module, "method": method, "param": param}
+    });
+    post(
+        host,
+        &identity,
+        module == "music.search.SearchCgiService",
+        &body,
+    )
+}
+fn rate_limited_body(body: &Value) -> bool {
+    crate::model::safe_integer(&body["code"]) == Some(2001)
+        || crate::model::safe_integer(&body["request"]["code"]) == Some(2001)
+}
+fn search_backoff_until(host: &impl Host) -> Option<u64> {
+    match host.state_get(SEARCH_BACKOFF_KEY) {
+        Ok(Some(value)) => value.parse::<u64>().ok(),
+        Ok(None) => None,
+        Err(error) => {
+            host.diagnostic("search.backoff", "StateRead", &error.code);
+            None
+        }
+    }
+}
+fn set_search_backoff(host: &impl Host) {
+    let until = host.now_ms().saturating_add(SEARCH_BACKOFF_MS);
+    if let Err(error) = host.state_set(SEARCH_BACKOFF_KEY, &until.to_string()) {
+        host.diagnostic("search.backoff", "StateWrite", &error.code);
+    }
 }
 pub fn rpc(
     host: &impl Host,
@@ -51,18 +128,24 @@ pub fn rpc(
     if authenticated {
         return auth.rpc(host, module, method, param);
     }
-    let mut body = send(
-        host,
-        json!({"comm":{"ct":11,"cv":"1003006","v":"1003006","tmeAppID":"qqmusiclight","uid":"0","udid":"0"},"request":{"module":module,"method":method,"param":&param}}),
-    )?;
-    let desktop = module == "music.search.SearchCgiService"
-        && method == "DoSearchForQQMusicMobile"
-        && (body["code"] == 2001 || body["code"] == 0 && body["request"]["code"] == 2001);
+    let search = module == "music.search.SearchCgiService";
+    if search {
+        if let Some(until) = search_backoff_until(host) {
+            let now = host.now_ms();
+            if until > now {
+                return Err(Error::new("rateLimited", "search.backoff").retry_after(until - now));
+            }
+        }
+    }
+    let mut body = anonymous(host, module, method, &param)?;
+    let desktop = search && method == "DoSearchForQQMusicLite" && rate_limited_body(&body);
     if desktop {
         host.diagnostic("search.retry-desktop", "UpstreamRejected", "upstream-2001");
-        body = send(
+        body = anonymous(
             host,
-            json!({"request":{"module":module,"method":"DoSearchForQQMusicDesktop","param":{"query":param["query"],"search_type":param["search_type"],"num_per_page":param["num_per_page"],"page_num":param["page_num"]}}}),
+            module,
+            "DoSearchForQQMusicDesktop",
+            &json!({"query":param["query"],"search_type":param["search_type"],"num_per_page":param["num_per_page"],"page_num":param["page_num"]}),
         )?;
     }
     if method == "get_song_detail_yqq"
@@ -83,8 +166,12 @@ pub fn rpc(
             .filter(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
             .map(|n| format!("rpc.upstream-{n}"))
             .unwrap_or_else(|| "rpc.upstream".into());
-        let error = if crate::model::safe_integer(code) == Some(2001) {
-            Error::new("rateLimited", &stage)
+        let numeric = crate::model::safe_integer(code);
+        let error = if matches!(numeric, Some(2001) | Some(104604)) {
+            if numeric == Some(2001) && search {
+                set_search_backoff(host);
+            }
+            Error::new("rateLimited", &stage).retry_after(SEARCH_BACKOFF_MS)
         } else {
             Error::new("sourceUnavailable", &stage)
         };
@@ -391,22 +478,13 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
             &request["page"],
             json!(["search", kind, request["keyword"]]).to_string(),
         )?;
-        let mut random = host.random(16)?;
-        if random.len() != 16 {
-            return Err(Error::new("invalidData", "search.random"));
-        }
-        random[6] = (random[6] & 15) | 64;
-        random[8] = (random[8] & 63) | 128;
-        let search_id = random
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let search_id = search_id(host)?;
         let data = rpc(
             host,
             auth,
             "music.search.SearchCgiService",
-            "DoSearchForQQMusicMobile",
-            json!({"searchid":search_id,"query":request["keyword"],"search_type":search_type,"num_per_page":state.limit,"page_num":state.offset/state.limit+1,"highlight":false,"grp":true,"selectors":{},"vec_selectors":[]}),
+            "DoSearchForQQMusicLite",
+            json!({"search_id":search_id,"remoteplace":"search.android.keyboard","query":request["keyword"],"page_num":state.offset/state.limit+1,"num_per_page":state.limit,"search_type":search_type,"highlight":0,"nqc_flag":0,"page_id":1,"grp":1}),
             false,
         )?;
         let values = items(&data["body"][key]);

@@ -47,6 +47,7 @@ pub(super) struct Login {
     wechat_http: HttpClient,
     mqtt: Option<Mqtt>,
     poll_errors: u8,
+    failure: Option<String>,
 }
 
 impl Login {
@@ -65,6 +66,7 @@ impl Login {
             wechat_http: HttpClient::default(),
             mqtt: None,
             poll_errors: 0,
+            failure: None,
         })
     }
 
@@ -75,6 +77,9 @@ impl Login {
             State::Failed | State::Expired => 800,
             _ => 801,
         }
+    }
+    pub fn failure_message(&self) -> &str {
+        self.failure.as_deref().unwrap_or("二维码失效或登录失败")
     }
     fn terminal(&self) -> bool {
         matches!(
@@ -94,6 +99,7 @@ impl Login {
             return;
         }
         self.state = State::Failed;
+        self.failure = Some(login_failure_message(error));
         host.diagnostic(&error.stage, "QrFailure", &error.code);
         self.close(host);
     }
@@ -491,44 +497,20 @@ impl Login {
             .parse::<u64>()
             .map_err(|_| Error::new("invalidData", "credential-payload"))?;
         let timeout_ms = remaining_until(host, self.deadline)?;
-        let exchanged = raw_rpc(
-            host,
-            &mut self.http,
-            &self.device,
-            None,
-            "music.login.LoginServer",
-            "Login",
-            json!({"musicid":numeric,"qrCodeID":self.identifier,"token":token}),
-            json!({"tmeLoginType":6}),
-            timeout_ms,
-        );
-        let credential = match exchanged.and_then(|value| credential_from(value, 6)) {
-            Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "cancelled" | "staleContext" | "permissionDenied"
-                ) =>
-            {
-                return Err(error)
-            }
-            Err(_) => {
-                let direct = json!({"musicid":id,"str_musicid":id,"musickey":token,"loginType":6});
-                let timeout_ms = remaining_until(host, self.deadline)?;
-                raw_rpc(
-                    host,
-                    &mut self.http,
-                    &self.device,
-                    Some(&direct),
-                    "music.UserInfo.userInfoServer",
-                    "GetLoginUserInfo",
-                    json!({}),
-                    json!({}),
-                    timeout_ms,
-                )?;
-                direct
-            }
-        };
+        let credential = credential_from(
+            raw_rpc(
+                host,
+                &mut self.http,
+                &self.device,
+                None,
+                "music.login.LoginServer",
+                "Login",
+                json!({"musicid":numeric,"qrCodeID":self.identifier,"token":token}),
+                json!({"tmeLoginType":6}),
+                timeout_ms,
+            )?,
+            6,
+        )?;
         self.issue(host, credential)
     }
     fn finalize_wechat(&mut self, host: &impl Host, code: &str) -> Result<()> {
@@ -599,6 +581,26 @@ impl Login {
         self.close(host);
         Ok(())
     }
+}
+
+fn login_failure_message(error: &Error) -> String {
+    let code = error
+        .stage
+        .rsplit_once("upstream-")
+        .and_then(|(_, tail)| tail.parse::<i64>().ok());
+    match code {
+        Some(1000 | 104401 | 104400) => "登录已失效，请重新扫码",
+        Some(20261) => "登录参数错误",
+        Some(20271) => "手机验证码错误",
+        Some(20272) => "账号绑定异常",
+        Some(20274) => "账号绑定缺失",
+        Some(20277 | 20278) => "账号受限，请在手机端检查账号状态后重试",
+        Some(20279) => "登录设备数超限，请在手机端退出其他设备后重试",
+        Some(20450) => "账号已被封禁",
+        Some(104604) => "操作过于频繁，请稍后再试",
+        _ => "登录失败，请稍后重试",
+    }
+    .into()
 }
 
 struct Mqtt {

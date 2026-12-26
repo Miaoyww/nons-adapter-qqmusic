@@ -120,7 +120,7 @@ fn create(host: &impl Host) -> Result<Value> {
         "display": format!("QMAPI.{}.001", random_digits(host, 6)?),
         "product": "iarim", "device": "sagit", "board": "eomam", "model": "MI 6",
         "fingerprint": format!("xiaomi/iarim/sagit:10/eomam.200122.001/{}:user/release-keys", random_digits(host, 7)?),
-        "procVersion": format!("Linux 5.4.0-54-generic-{} (android-build@google.com)", random_hex(host, 8)?),
+        "procVersion": format!("Linux 4.4.223-perf-g{} (android-build@google.com)", random_hex(host, 8)?),
         "imei": imei, "brand": "Xiaomi", "androidId": random_hex(host, 16)?,
         "openUdid": random_hex(host, 32)?, "osRelease": "10", "sdk": 29
     }))
@@ -332,7 +332,13 @@ pub fn comm(device: &Value, credential: Option<&Value>, overrides: &Value) -> Va
     }
     comm
 }
-pub fn prepare(host: &impl Host) -> Result<Value> {
+pub fn user_agent(device: &Value) -> String {
+    format!(
+        "QQMusic 14090008(android {})",
+        identifier(&device["osRelease"])
+    )
+}
+pub fn ensure(host: &impl Host) -> Result<Value> {
     let mut device = match host.state_get("device")? {
         Some(value) => {
             let value: Value = serde_json::from_str(&value)
@@ -349,7 +355,10 @@ pub fn prepare(host: &impl Host) -> Result<Value> {
         }
     };
     ensure_qimei(host, &mut device)?;
-    let body = json!({ "comm": comm(&device, None, &json!({})), "req_0": {
+    Ok(device)
+}
+fn bootstrap_session(host: &impl Host, device: &mut Value) -> Result<()> {
+    let body = json!({ "comm": comm(device, None, &json!({})), "req_0": {
         "module": "music.getSession.session", "method": "GetSession",
         "param": { "uid": device["sessionUid"].as_str().unwrap_or(""), "vkey": 0, "caller": 0 }
     }});
@@ -359,13 +368,7 @@ pub fn prepare(host: &impl Host) -> Result<Value> {
             "https://u.y.qq.com/cgi-bin/musicu.fcg",
             vec![
                 ("Content-Type".into(), "application/json".into()),
-                (
-                    "User-Agent".into(),
-                    format!(
-                        "QQMusic 14090008(android {})",
-                        identifier(&device["osRelease"])
-                    ),
-                ),
+                ("User-Agent".into(), user_agent(device)),
             ],
             body.to_string().into_bytes(),
             true,
@@ -394,6 +397,42 @@ pub fn prepare(host: &impl Host) -> Result<Value> {
     device["sessionUid"] = json!(uid);
     device["sessionSid"] = json!(sid);
     device["sessionVkey"] = session["vkey"].clone();
+    Ok(())
+}
+pub fn cached_session(host: &impl Host, device: &mut Value) -> Result<()> {
+    const KEY: &str = "session";
+    const TTL_MS: u64 = 60 * 60 * 1000;
+    let now = host.now_ms();
+    if let Some(saved) = host.state_get(KEY)? {
+        if let Ok(value) = serde_json::from_str::<Value>(&saved) {
+            let uid = value["uid"].as_str().unwrap_or("");
+            let sid = value["sid"].as_str().unwrap_or("");
+            let saved_at = value["savedAt"].as_u64().unwrap_or(0);
+            if !uid.is_empty()
+                && !sid.is_empty()
+                && saved_at > 0
+                && now.saturating_sub(saved_at) < TTL_MS
+            {
+                device["sessionUid"] = json!(uid);
+                device["sessionSid"] = json!(sid);
+                device["sessionVkey"] = value["vkey"].clone();
+                return Ok(());
+            }
+        }
+    }
+    bootstrap_session(host, device)?;
+    let value = json!({
+        "uid": device["sessionUid"],
+        "sid": device["sessionSid"],
+        "vkey": device["sessionVkey"],
+        "savedAt": now
+    });
+    host.state_set(KEY, &value.to_string())?;
+    Ok(())
+}
+pub fn prepare(host: &impl Host) -> Result<Value> {
+    let mut device = ensure(host)?;
+    bootstrap_session(host, &mut device)?;
     persist(host, &device)?;
     Ok(device)
 }

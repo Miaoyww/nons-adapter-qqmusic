@@ -11,6 +11,7 @@ use url::Url;
 
 const MUSICU: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const HOUR: u64 = 3_600_000;
+const LOGIN_BACKOFF_KEY: &str = "login-backoff";
 
 #[derive(Default)]
 pub struct Auth {
@@ -56,6 +57,7 @@ impl Auth {
             }
             return Ok(());
         }
+        self.restore_backoff(host);
         if host.now_ms() < self.next_login_at {
             return Err(Error::new("rateLimited", "login.backoff")
                 .retry_after(self.next_login_at.saturating_sub(host.now_ms())));
@@ -83,6 +85,34 @@ impl Auth {
             .saturating_mul(1_u64 << self.failures.saturating_sub(1).min(5))
             .min(900_000);
         self.next_login_at = host.now_ms().saturating_add(delay);
+        self.persist_backoff(host);
+    }
+
+    fn restore_backoff(&mut self, host: &impl Host) {
+        match host.state_get(LOGIN_BACKOFF_KEY) {
+            Ok(Some(value)) => {
+                if let Ok(saved) = serde_json::from_str::<Value>(&value) {
+                    let failures = saved["failures"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(u64::from(u32::MAX));
+                    let next = saved["nextAt"].as_u64().unwrap_or(0);
+                    if next > self.next_login_at {
+                        self.failures = failures as u32;
+                        self.next_login_at = next;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => host.diagnostic("login.backoff", "StateRead", &error.code),
+        }
+    }
+
+    fn persist_backoff(&self, host: &impl Host) {
+        let value = json!({"failures": self.failures, "nextAt": self.next_login_at});
+        if let Err(error) = host.state_set(LOGIN_BACKOFF_KEY, &value.to_string()) {
+            host.diagnostic("login.backoff", "StateWrite", &error.code);
+        }
     }
 
     pub fn account(&mut self, host: &impl Host, request: &Value) -> Result<Value> {
@@ -116,10 +146,12 @@ impl Auth {
                 let advance = login.advance(host, 1000);
                 self.login = Some(login);
                 advance?;
-                let login = self.login.as_mut().unwrap();
-                let code = login.progress();
-                if code == 803 && !login.published {
-                    let session = login
+                let code = self.login.as_ref().unwrap().progress();
+                if code == 803 && !self.login.as_ref().unwrap().published {
+                    let session = self
+                        .login
+                        .as_ref()
+                        .unwrap()
                         .issued
                         .as_ref()
                         .ok_or_else(|| Error::new("invalidData", "login.issue"))?
@@ -127,19 +159,22 @@ impl Auth {
                     let profile = profile_raw(host, &mut self.http, &session)?;
                     let account = model::account_record(&profile, &session["credential"])?;
                     host.credential_publish(&account.to_string(), session.to_string().as_bytes())?;
-                    login.published = true;
+                    self.login.as_mut().unwrap().published = true;
                     self.failures = 0;
                     self.next_login_at = 0;
+                    self.persist_backoff(host);
                 }
                 if code == 800 && !self.login_failure_recorded {
                     self.backoff(host);
                     self.login_failure_recorded = true;
                 }
-                Ok(
-                    json!({"type":"progress","data":{"code":code,"message":match code {
-                        803 => "登录成功", 802 => "已扫码，请在手机确认", 800 => "二维码失效或登录失败", _ => "等待扫码"
-                    }}}),
-                )
+                let message: String = match code {
+                    803 => "登录成功".into(),
+                    802 => "已扫码，请在手机确认".into(),
+                    800 => self.login.as_ref().unwrap().failure_message().into(),
+                    _ => "等待扫码".into(),
+                };
+                Ok(json!({"type":"progress","data":{"code":code,"message":message}}))
             }
             Some("profile") => {
                 let session = self.session(host)?;
@@ -609,14 +644,21 @@ fn credential_cookie(credential: &Value) -> String {
     format!("uin={id}; qqmusic_uin={id}; qm_keyst={key}; qqmusic_key={key}")
 }
 fn upstream_error(code: i64, stage: &str) -> Error {
-    Error::new(
+    let error = Error::new(
         if [1000, 104401, 104400].contains(&code) {
             "unauthenticated"
+        } else if matches!(code, 2001 | 104604) {
+            "rateLimited"
         } else {
             "sourceUnavailable"
         },
         &format!("{stage}.upstream-{code}"),
-    )
+    );
+    if code == 2001 || code == 104604 {
+        error.retry_after(30_000)
+    } else {
+        error
+    }
 }
 fn safe_upstream(value: &Value) -> String {
     if !value.is_number() && !value.is_string() {
@@ -691,10 +733,7 @@ fn raw_rpc(
 ) -> Result<Value> {
     let mut headers = vec![
         ("Content-Type".into(), "application/json".into()),
-        (
-            "User-Agent".into(),
-            format!("QQMusic 14090008(android {})", string(&device["osRelease"])),
-        ),
+        ("User-Agent".into(), device::user_agent(device)),
     ];
     if let Some(credential) = credential {
         headers.push(("Cookie".into(), credential_cookie(credential)));

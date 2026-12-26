@@ -97,6 +97,8 @@ async function component({
   searchFailureCode = 2001,
   searchFailureLevel = 'root',
   rejectDesktopSearch = false,
+  loginExchangeCode = 0,
+  sharedStates = null,
   beforeSuback = [],
   afterSuback = [],
   wsRedirects = 0,
@@ -127,7 +129,7 @@ async function component({
     eventTimeouts = [],
     websocketTimeouts = [],
     socketUrls = [],
-    states = new Map(),
+    states = sharedStates ?? new Map(),
     sockets = new Set(),
     diagnostics = []
   let subscribed = false,
@@ -229,7 +231,7 @@ async function component({
           body = {
             code: 0,
             req_0: {
-              code: method === 'Login' && rejectRefresh ? 1000 : 0,
+              code: method === 'Login' ? (rejectRefresh ? 1000 : loginExchangeCode) : 0,
               data:
                 method === 'UrlGetVkey'
                   ? {
@@ -369,7 +371,7 @@ async function component({
             }
           }
         }
-        if (sent.request?.method === 'DoSearchForQQMusicMobile') {
+        if (sent.request?.method === 'DoSearchForQQMusicLite') {
           const mobileKinds = ['item_song', 'singer', 'item_album', 'item_songlist']
           body = {
             code: 0,
@@ -387,7 +389,7 @@ async function component({
           }
         }
         if (
-          (sent.request?.method === 'DoSearchForQQMusicMobile' ||
+          (sent.request?.method === 'DoSearchForQQMusicLite' ||
             (rejectDesktopSearch && sent.request?.method === 'DoSearchForQQMusicDesktop')) &&
           searchCalls++ < searchRejections
         )
@@ -567,6 +569,22 @@ async function component({
   }
 }
 
+function searchRequests(fixture) {
+  return fixture.requests
+    .map((request) => {
+      let body
+      try {
+        body = JSON.parse(new TextDecoder().decode(request.body))
+      } catch {
+        return null
+      }
+      return body?.request?.module === 'music.search.SearchCgiService'
+        ? { url: new URL(request.url), body }
+        : null
+    })
+    .filter(Boolean)
+}
+
 test('WeChat login keeps Set-Cookie across more than three manual redirects', async () => {
   const fixture = await component({ httpRedirections: 5 })
   try {
@@ -685,7 +703,21 @@ test('actual Component search leaves Content-Length to Host and keeps stable mid
     assert.equal(response.data.data.items[0].reference.id, 'SongMID')
     const detail = fixture.call('music.read-track', response.data.data.items[0].reference)
     assert.equal(detail.status, 'ok')
-    assert.equal(fixture.requests.length, 2)
+    assert.equal(fixture.requests.length, 4)
+    const search = fixture.requests.find((request) => new URL(request.url).pathname.endsWith('/musics.fcg'))
+    assert.ok(search)
+    assert.ok(new URL(search.url).searchParams.get('sign').startsWith('zzc'))
+    assert.ok(
+      search.headers.some(
+        (header) =>
+          header.name.toLowerCase() === 'user-agent' &&
+          header.value.startsWith('QQMusic 14090008(android 10)')
+      )
+    )
+    const searchBody = JSON.parse(new TextDecoder().decode(search.body))
+    assert.equal(searchBody.comm.QIMEI, '1234567890123456')
+    assert.equal(searchBody.comm.tmeAppID, 'qqmusiclight')
+    assert.notEqual(searchBody.comm.uid, '0')
     for (const request of fixture.requests) {
       assert.equal(request.method, 'POST')
       assert.equal(request.followRedirects, true)
@@ -820,12 +852,17 @@ for (const searchFailureLevel of ['root', 'request'])
       const response = fixture.call('music.business', request)
       assert.equal(response.status, 'ok', JSON.stringify(response))
       assert.equal(response.data.data.items[0].reference.id, 'SongMID')
-      assert.equal(fixture.requests.length, 2)
-      const [first, retry] = fixture.requests.map((value) => JSON.parse(new TextDecoder().decode(value.body)))
+      const calls = searchRequests(fixture)
+      assert.equal(calls.length, 2)
+      const [{ body: first }, { body: retry }] = calls
       assert.ok(first.comm)
-      assert.equal(first.request.method, 'DoSearchForQQMusicMobile')
-      assert.equal(retry.comm, undefined)
+      assert.ok(first.comm.QIMEI)
+      assert.equal(first.request.method, 'DoSearchForQQMusicLite')
+      assert.ok(retry.comm)
       assert.equal(retry.request.method, 'DoSearchForQQMusicDesktop')
+      assert.ok(
+        calls.every(({ url }) => url.pathname.endsWith('/musics.fcg') && url.searchParams.get('sign').startsWith('zzc'))
+      )
       for (const key of ['query', 'search_type', 'num_per_page', 'page_num'])
         assert.equal(retry.request.param[key], first.request.param[key])
       assert.ok(
@@ -842,7 +879,7 @@ for (const [kind, expected] of [
   ['album', 'AlbumMID'],
   ['playlist', '123']
 ])
-  test(`actual Component recovers rejected Mobile ${kind} search through Desktop while preserving its page`, async () => {
+  test(`actual Component recovers rejected Lite ${kind} search through Desktop while preserving its page`, async () => {
     const fixture = await component({ searchRejections: 2 })
     try {
       const scope = JSON.stringify(['search', kind, '烂泥'])
@@ -859,8 +896,9 @@ for (const [kind, expected] of [
       assert.equal(response.data.data.items[0].reference.id, expected)
       assert.equal(response.data.data.items[0].reference.source, 'qqmusic')
       assert.equal(JSON.parse(response.data.data.nextCursor).offset, 6)
-      assert.equal(fixture.requests.length, 2)
-      const retry = JSON.parse(new TextDecoder().decode(fixture.requests[1].body))
+      const calls = searchRequests(fixture)
+      assert.equal(calls.length, 2)
+      const retry = calls[1].body
       assert.equal(retry.request.method, 'DoSearchForQQMusicDesktop')
       assert.equal(retry.request.param.page_num, 2)
       assert.equal(retry.request.param.num_per_page, 5)
@@ -891,8 +929,21 @@ for (const [searchFailureCode, attempts] of [
         response.data.code,
         searchFailureCode === 2001 ? 'rateLimited' : 'sourceUnavailable'
       )
-      assert.equal(fixture.requests.length, attempts)
+      assert.equal(searchRequests(fixture).length, attempts)
       assert.equal(fixture.diagnostics.at(-1).stage, `rpc.upstream-${searchFailureCode}`)
+      if (searchFailureCode === 2001) {
+        assert.ok(response.data.retryAfterMs > 0)
+        const blocked = fixture.call('music.business', {
+          operation: 'search',
+          kind: 'track',
+          keyword: '测试',
+          page: { limit: 5, cursor: null }
+        })
+        assert.equal(blocked.status, 'error')
+        assert.equal(blocked.data.code, 'rateLimited')
+        assert.ok(blocked.data.retryAfterMs > 0)
+        assert.equal(searchRequests(fixture).length, attempts)
+      }
     } finally {
       fixture.instance.shutdown()
     }
@@ -1380,12 +1431,21 @@ test('public playlists read bounded upstream pages and preserve cursor order', a
       cursor = result.data.data.nextCursor
       assert.ok(cursor)
     }
-    assert.equal(fixture.requests.length, 2)
+    const calls = fixture.requests
+      .map((request) => {
+        try {
+          return JSON.parse(new TextDecoder().decode(request.body))
+        } catch {
+          return null
+        }
+      })
+      .filter((body) => body?.request?.module === 'music.srfDissInfo.aiDissInfo')
+    assert.equal(calls.length, 2)
     assert.ok(
-      fixture.requests.every(
-        (request) =>
-          request.method === 'POST' &&
-          JSON.parse(new TextDecoder().decode(request.body)).request.method === 'uniform_get_Dissinfo'
+      calls.every(
+        (body) =>
+          body.request.method === 'uniform_get_Dissinfo' &&
+          body.comm.QIMEI === '1234567890123456'
       )
     )
   } finally {
@@ -1532,6 +1592,83 @@ test('a disconnected QR channel fails explicitly and releases its transport', as
     fixture.instance.shutdown()
   }
   assert.equal(fixture.sockets.size, 0)
+})
+
+test('QQ device limit rejection keeps the real reason and skips fabricated credential fallback', async () => {
+  const fixture = await component({ loginExchangeCode: 20279 })
+  try {
+    const begin = fixture.start('qq')
+    assert.equal(begin.status, 'ok', JSON.stringify(begin))
+    fixture.confirm('qq')
+    let progress
+    for (let i = 0; i < 5; i++) {
+      progress = fixture.call('music.account', {
+        operation: 'pollLogin',
+        key: begin.data.data.key
+      })
+      if (progress.data?.data?.code === 800) break
+    }
+    assert.equal(progress.status, 'ok', JSON.stringify(progress))
+    assert.equal(progress.data.data.code, 800)
+    assert.match(progress.data.data.message, /登录设备数超限/)
+    assert.equal(fixture.published(), null)
+    assert.ok(
+      !fixture.requests.some((request) => {
+        try {
+          return new TextDecoder().decode(request.body).includes('GetLoginUserInfo')
+        } catch {
+          return false
+        }
+      }),
+      'a rejected QR exchange must not retry with the raw cookie token'
+    )
+    const backoff = JSON.parse(fixture.states.get('login-backoff'))
+    assert.ok(backoff.nextAt > 0)
+  } finally {
+    fixture.instance.shutdown()
+  }
+})
+
+test('QQ login backoff persists across a fresh Component store', async () => {
+  const states = new Map()
+  const first = await component({ loginExchangeCode: 20279, sharedStates: states })
+  try {
+    const begin = first.start('qq')
+    first.confirm('qq')
+    let progress
+    for (let i = 0; i < 5; i++) {
+      progress = first.call('music.account', {
+        operation: 'pollLogin',
+        key: begin.data.data.key
+      })
+      if (progress.data?.data?.code === 800) break
+    }
+    assert.equal(progress.data.data.code, 800)
+  } finally {
+    first.instance.shutdown()
+  }
+  const second = await component({ sharedStates: states })
+  try {
+    const preparation = JSON.parse(
+      second.instance.call(
+        'music.prepare-login',
+        JSON.stringify({
+          session: { source: 'qqmusic' },
+          request: { operation: 'beginLogin', method: 'qq' }
+        })
+      )
+    )
+    assert.equal(preparation.status, 'error', JSON.stringify(preparation))
+    assert.equal(preparation.data.code, 'rateLimited')
+    assert.ok(preparation.data.retryAfterMs > 0)
+    assert.ok(
+      !second.requests.some((request) =>
+        new TextDecoder().decode(request.body).includes('CreateQRCode')
+      )
+    )
+  } finally {
+    second.instance.shutdown()
+  }
 })
 
 test('library lists exclude the system likes directory before pagination but retain a same-name regular playlist', async () => {

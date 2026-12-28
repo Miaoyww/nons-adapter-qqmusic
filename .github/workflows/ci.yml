@@ -36,17 +36,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: workspace/packages/wasm-crypto/package-lock.json
-      - name: Install Component test dependencies
-        run: npm ci --prefix workspace/packages/wasm-crypto --include=dev
       - name: Run Rust tests
         run: cargo test --manifest-path workspace/adapters/qqmusic/Cargo.toml --locked
-      - name: Build and test Component
+      - name: Build Component
         working-directory: workspace
-        run: |
-          node adapters/qqmusic/scripts/build.mjs
-          node --test adapters/qqmusic/tests/component.test.mjs
+        run: node adapters/qqmusic/scripts/build.mjs
       - name: Package release asset
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

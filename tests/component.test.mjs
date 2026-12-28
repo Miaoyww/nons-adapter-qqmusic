@@ -114,7 +114,7 @@ async function component({
   redirectCrossOrigin = false,
   largeRedirectCookie = false,
   expiresIn = 180,
-  createdPlaylists = [
+  createdPlaylists: initialCreatedPlaylists = [
     {
       tid: 123,
       dirName: 'Private playlist',
@@ -122,7 +122,23 @@ async function component({
       dirShow: 2,
       logo: 'https://y.gtimg.cn/private.jpg'
     }
-  ]
+  ],
+  recommendedPlaylists = [
+    {
+      Playlist: {
+        basic: {
+          tid: 7001,
+          title: 'Recommended playlist',
+          cover: { default_url: 'https://y.gtimg.cn/recommended.jpg' },
+          creator: { nick: 'Editor' },
+          song_cnt: 12,
+          play_cnt: 345
+        }
+      }
+    }
+  ],
+  dailySongs = [fixtureTrack],
+  radarSongs = [{ ...fixtureTrack, mid: 'RadarMID', title: 'Radar track' }]
 } = {}) {
   const frames = [],
     requests = [],
@@ -142,7 +158,11 @@ async function component({
     confirmed = false,
     published = null,
     replaced = null,
-    invalidated = false
+    invalidated = false,
+    favoriteLiked = new Map(),
+    nextPlaylistDir = 50,
+    nextPlaylistTid = 9001
+  const createdPlaylists = initialCreatedPlaylists.map((item) => ({ ...item }))
   const transport = {
     httpRequest(request) {
       requests.push(request)
@@ -224,11 +244,136 @@ async function component({
         body = confirmed
           ? "window.wx_errcode=405;window.wx_code='fixture-code';"
           : "window.wx_errcode=408;window.wx_code='';"
+      else if (url.hostname === 'c.y.qq.com') {
+        if (url.pathname.includes('fcg_get_diss_tag_conf.fcg'))
+          body = {
+            code: 0,
+            subcode: 0,
+            data: {
+              categories: [
+                {
+                  categoryGroupName: '热门',
+                  items: [{ categoryId: 10000000, categoryName: '全部' }]
+                },
+                {
+                  categoryGroupName: '流派',
+                  items: [{ categoryId: 6, categoryName: '流行' }]
+                }
+              ]
+            }
+          }
+        else
+          body = {
+            code: 0,
+            data: {
+              sum: 1,
+              list: [
+                {
+                  dissid: '8001',
+                  dissname: 'Square playlist',
+                  imgurl: 'https://y.gtimg.cn/square.jpg',
+                  introduction: 'Square description',
+                  listennum: 654,
+                  creator: { name: 'Square editor' }
+                }
+              ]
+            }
+          }
+      }
       else {
         const value = JSON.parse(new TextDecoder().decode(request.body))
         if (value.req_0) {
           const method = value.req_0.method
-          body = {
+          const param = value.req_0.param || {}
+          let specialized
+          if (method === 'GetRecommendFeed') specialized = { List: recommendedPlaylists, HasMore: true }
+          else if (method === 'uniform_get_Dissinfo' && param.dirid === 202)
+            specialized = { songlist: dailySongs }
+          else if (method === 'uniform_get_Dissinfo') {
+            const playlist = createdPlaylists.find((item) => item.dirId === param.dirid)
+            specialized = playlist
+              ? {
+                  dirinfo: {
+                    dirid: playlist.dirId,
+                    title: playlist.dirName,
+                    desc: playlist.desc || '',
+                    picurl: playlist.logo || '',
+                    picurl2: '',
+                    dir_show: playlist.dirShow || 2,
+                    tag: []
+                  }
+                }
+              : { dirinfo: { dissname: 'Public playlist' }, songlist: [], total_song_num: 0 }
+          } else if (method === 'GetRadarSong')
+            specialized = {
+              VecSongs: radarSongs.map((track) => ({ Track: track })),
+              HasMore: true
+            }
+          else if (method === 'IsSongFanByMid')
+            specialized = {
+              m_fan: Object.fromEntries(
+                param.v_songMid.map((mid) => [mid, favoriteLiked.get(mid) ?? false])
+              )
+            }
+          else if (method === 'AddSonglist' || method === 'DelSonglist') {
+            if (param.dirId === 201)
+              favoriteLiked.set(songDetail.mid, method === 'AddSonglist')
+            const target = createdPlaylists.find((item) => item.dirId === param.dirId)
+            specialized = {
+              retCode: 0,
+              result:
+                param.dirId === 201
+                  ? { dirId: 201, tid: 123 }
+                  : { dirId: param.dirId, tid: target?.tid || 0 }
+            }
+          } else if (method === 'AddPlaylist') {
+            const created = {
+              tid: nextPlaylistTid++,
+              dirName: param.dirName,
+              dirId: nextPlaylistDir++,
+              dirShow: param.dirShow || 1,
+              desc: param.dirDesc || '',
+              logo: ''
+            }
+            createdPlaylists.push(created)
+            specialized = {
+              retCode: 0,
+              result: { tid: created.tid, dirId: created.dirId, dirName: created.dirName }
+            }
+          } else if (method === 'EditPlaylist') {
+            const playlist = createdPlaylists.find((item) => item.dirId === param.dirId)
+            if (playlist) {
+              playlist.dirName = param.dirNewName
+              playlist.desc = param.dirNewDesc
+            }
+            specialized = {
+              retCode: 0,
+              result: { tid: playlist?.tid || 0, dirId: param.dirId }
+            }
+          } else if (method === 'DelPlaylist') {
+            const index = createdPlaylists.findIndex((item) => item.dirId === param.dirId)
+            const removed = index >= 0 ? createdPlaylists.splice(index, 1)[0] : undefined
+            specialized = {
+              retCode: 0,
+              result: { tid: removed?.tid || 0, dirId: param.dirId, updateTime: 0 }
+            }
+          } else if (method === 'GetFollowSingerList')
+            specialized = {
+              Total: 1,
+              List: [{ MID: 'ArtistMID', Name: 'Followed artist', Desc: 'Artist bio' }],
+              HasMore: false
+            }
+          else if (method === 'AddDislike') specialized = { Retcode: 0 }
+          if (specialized !== undefined)
+            body = {
+              code: 0,
+              req_0: {
+                code: method === 'Login' ? (rejectRefresh ? 1000 : loginExchangeCode) : 0,
+                data: specialized
+              }
+            }
+          else
+            body = {
             code: 0,
             req_0: {
               code: method === 'Login' ? (rejectRefresh ? 1000 : loginExchangeCode) : 0,
@@ -563,8 +708,10 @@ async function component({
         )
       )
     },
-    call(method, request) {
-      return JSON.parse(instance.call(method, JSON.stringify({ session: { source: 'qqmusic' }, request })))
+    call(method, request, configuration) {
+      const input = { session: { source: 'qqmusic' }, request }
+      if (configuration !== undefined) input.configuration = configuration
+      return JSON.parse(instance.call(method, JSON.stringify(input)))
     }
   }
 }
@@ -1369,43 +1516,307 @@ test('manifest and descriptor use the current contract without legacy network ho
   }
 })
 
-test('readonly favorites enumerate the liked playlist through favorites paging without write capability', async () => {
+test('account writes are disabled by default and require the adapter switch', async () => {
+  const manifest = JSON.parse(await readFile(resolve(project, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.settings.fields[0].key, 'writes-enabled')
+  assert.equal(manifest.settings.fields[0].default, false)
+  const fixture = await component({ credential: await credentialFixture() })
+  const playlist = { source: 'qqmusic', kind: 'playlist', id: '123' }
+  const track = { source: 'qqmusic', kind: 'track', id: 'SongMID' }
+  try {
+    for (const request of [
+      { operation: 'setFavorite', track, liked: true },
+      { operation: 'createPlaylist', name: '新歌单', private: false },
+      { operation: 'updatePlaylist', playlist, name: '改名', description: '' },
+      { operation: 'deletePlaylist', playlist },
+      { operation: 'playlistTrack', playlist, track, add: true },
+      { operation: 'dislike', track }
+    ]) {
+      const result = fixture.call('music.business', request)
+      assert.equal(result.status, 'error', request.operation)
+      assert.equal(result.data.code, 'permissionDenied', request.operation)
+    }
+    assert.equal(fixture.requests.length, 0)
+    const explicitlyDisabled = fixture.call(
+      'music.business',
+      { operation: 'createPlaylist', name: '新歌单', private: false },
+      { 'writes-enabled': false }
+    )
+    assert.equal(explicitlyDisabled.data.code, 'permissionDenied')
+    const enabled = fixture.call(
+      'music.business',
+      { operation: 'createPlaylist', name: '新歌单', private: false },
+      { 'writes-enabled': true }
+    )
+    assert.equal(enabled.status, 'ok', JSON.stringify(enabled))
+  } finally {
+    fixture.instance.shutdown()
+  }
+})
+
+test('favorites write through the liked directory and skip an already-satisfied state', async () => {
   const credential = await credentialFixture()
-  const fixture = await component({
-    credential,
-    playlistSongs: Array.from({ length: 60 }, (_, index) => ({
-      ...fixtureTrack,
-      mid: `Liked${index}`
-    }))
-  })
+  const likedSongs = Array.from({ length: 60 }, (_, index) => ({
+    ...fixtureTrack,
+    mid: `Liked${index}`
+  }))
+  const fixture = await component({ credential, playlistSongs: likedSongs })
   try {
     const descriptor = fixture.call('music.descriptor', null).data
     assert.equal(descriptor.contractVersion, 3)
     assert.ok(!('coverHosts' in descriptor))
-    assert.ok(descriptor.capabilities.includes('favoritesRead'))
-    assert.ok(!descriptor.capabilities.includes('favorites'))
-    let cursor = null
-    const ids = []
-    do {
-      const result = fixture.call('music.business', {
-        operation: 'favoritesPage',
-        page: { limit: 25, cursor }
-      })
-      assert.equal(result.status, 'ok', JSON.stringify(result))
-      assert.equal(result.data.type, 'favoritesPage')
-      ids.push(...result.data.data.items.map((item) => item.id))
-      cursor = result.data.data.nextCursor
-    } while (cursor)
-    assert.deepEqual(
-      ids,
-      Array.from({ length: 60 }, (_, index) => `Liked${index}`)
+    for (const capability of ['favorites', 'playlistWrite', 'recommendations', 'privateFm'])
+      assert.ok(descriptor.capabilities.includes(capability), capability)
+    assert.ok(!descriptor.capabilities.includes('favoritesRead'))
+    const snapshot = fixture.call('music.business', { operation: 'favorites' })
+    assert.equal(snapshot.status, 'ok', JSON.stringify(snapshot))
+    assert.equal(snapshot.data.type, 'favorites')
+    assert.equal(snapshot.data.data.length, 60)
+    assert.deepEqual(snapshot.data.data[0], { source: 'qqmusic', kind: 'track', id: 'Liked0' })
+    assert.equal(snapshot.data.data[59].id, 'Liked59')
+    const track = { source: 'qqmusic', kind: 'track', id: 'SongMID' }
+    const disabled = fixture.call('music.business', {
+      operation: 'setFavorite',
+      track,
+      liked: true
+    })
+    assert.equal(disabled.status, 'error')
+    assert.equal(disabled.data.code, 'permissionDenied')
+    assert.equal(
+      fixture.requests.some((request) => {
+        if (!request.body.length) return false
+        const body = JSON.parse(new TextDecoder().decode(request.body))
+        return body.req_0?.module === 'music.musicasset.PlaylistDetailWrite'
+      }),
+      false
     )
+    const enabled = { 'writes-enabled': true }
     const write = fixture.call('music.business', {
       operation: 'setFavorite',
-      track: { source: 'qqmusic', kind: 'track', id: 'Liked0' },
-      liked: false
+      track,
+      liked: true
+    }, enabled)
+    assert.equal(write.status, 'ok', JSON.stringify(write))
+    assert.equal(write.data.type, 'write')
+    assert.ok(write.data.data.operations.includes('favorites'))
+    const favoriteWrites = () =>
+      fixture.requests
+        .filter((request) => request.body.length)
+        .map((request) => JSON.parse(new TextDecoder().decode(request.body)))
+        .filter((body) => body.req_0?.module === 'music.musicasset.PlaylistDetailWrite')
+        .filter((body) => body.req_0.param.dirId === 201)
+    assert.equal(favoriteWrites().length, 1)
+    assert.deepEqual(favoriteWrites()[0].req_0.param.v_songInfo, [
+      { songId: fixtureTrack.id, songType: 0 }
+    ])
+    const unchanged = fixture.call(
+      'music.business',
+      { operation: 'setFavorite', track, liked: true },
+      enabled
+    )
+    assert.equal(unchanged.status, 'ok', JSON.stringify(unchanged))
+    assert.equal(favoriteWrites().length, 1)
+    const remove = fixture.call(
+      'music.business',
+      { operation: 'setFavorite', track, liked: false },
+      enabled
+    )
+    assert.equal(remove.status, 'ok', JSON.stringify(remove))
+    assert.equal(favoriteWrites().length, 2)
+    assert.equal(favoriteWrites()[1].req_0.method, 'DelSonglist')
+  } finally {
+    fixture.instance.shutdown()
+  }
+})
+
+test('discovery exposes recommended and square playlists, categories, radar and playback feeds', async () => {
+  const credential = await credentialFixture()
+  const fixture = await component({ credential })
+  try {
+    const recommended = fixture.call('music.business', {
+      operation: 'recommendedPlaylists',
+      section: 'recommended',
+      category: '全部',
+      order: 'hot',
+      page: { cursor: null, limit: 5 }
     })
-    assert.equal(write.data.code, 'unsupported')
+    assert.equal(recommended.status, 'ok', JSON.stringify(recommended))
+    assert.equal(recommended.data.type, 'entities')
+    const item = recommended.data.data.items[0]
+    assert.equal(item.reference.id, '7001')
+    assert.equal(item.name, 'Recommended playlist')
+    assert.equal(item.trackCount, 12)
+    assert.equal(item.playCount, 345)
+    assert.equal(item.cover.reference, 'url:https://y.gtimg.cn/recommended.jpg')
+    assert.ok(recommended.data.data.nextCursor)
+
+    const categories = fixture.call('music.business', { operation: 'categories' })
+    assert.equal(categories.status, 'ok', JSON.stringify(categories))
+    assert.deepEqual(categories.data.data, [
+      { name: '全部', group: '热门' },
+      { name: '流行', group: '流派' }
+    ])
+    const square = fixture.call('music.business', {
+      operation: 'recommendedPlaylists',
+      section: 'square',
+      category: '流行',
+      order: 'new',
+      page: { cursor: null, limit: 5 }
+    })
+    assert.equal(square.status, 'ok', JSON.stringify(square))
+    assert.equal(square.data.data.items[0].reference.id, '8001')
+    assert.equal(square.data.data.items[0].cover.reference, 'url:https://y.gtimg.cn/square.jpg')
+    const squareUrl = fixture.requests
+      .map((request) => new URL(request.url))
+      .find((url) => url.pathname.includes('fcg_get_diss_by_tag.fcg'))
+    assert.equal(squareUrl.searchParams.get('categoryId'), '6')
+    assert.equal(squareUrl.searchParams.get('sortId'), '2')
+
+    const radar = fixture.call('music.business', { operation: 'radar' })
+    assert.equal(radar.status, 'ok', JSON.stringify(radar))
+    assert.equal(radar.data.data.reference.id, 'radar')
+    const radarTracks = fixture.call('music.business', {
+      operation: 'tracks',
+      entity: radar.data.data.reference,
+      page: { cursor: null, limit: 25 }
+    })
+    assert.equal(radarTracks.status, 'ok', JSON.stringify(radarTracks))
+    assert.equal(radarTracks.data.data.items[0].reference.id, 'RadarMID')
+    assert.equal(radarTracks.data.data.nextCursor, null)
+
+    const daily = fixture.call('music.business', {
+      operation: 'recommendedTracks',
+      kind: 'daily'
+    })
+    assert.equal(daily.status, 'ok', JSON.stringify(daily))
+    assert.equal(daily.data.data.items[0].reference.id, 'SongMID')
+    assert.equal(daily.data.data.nextCursor, null)
+    const firstFm = fixture.call('music.business', {
+      operation: 'recommendedTracks',
+      kind: 'fm'
+    })
+    const secondFm = fixture.call('music.business', {
+      operation: 'recommendedTracks',
+      kind: 'fm'
+    })
+    assert.equal(firstFm.status, 'ok', JSON.stringify(firstFm))
+    assert.equal(secondFm.status, 'ok', JSON.stringify(secondFm))
+    const fmPages = fixture.requests
+      .filter((request) => request.body.length)
+      .map((request) => JSON.parse(new TextDecoder().decode(request.body)))
+      .filter((body) => body.req_0?.method === 'GetRadarSong')
+      .map((body) => body.req_0.param.Page)
+    assert.deepEqual(fmPages.slice(-2), [1, 2])
+
+    const dislike = fixture.call('music.business', {
+      operation: 'dislike',
+      track: { source: 'qqmusic', kind: 'track', id: 'SongMID' }
+    }, { 'writes-enabled': true })
+    assert.equal(dislike.status, 'ok', JSON.stringify(dislike))
+    assert.ok(
+      fixture.requests.some((request) => {
+        if (!request.body.length) return false
+        const body = JSON.parse(new TextDecoder().decode(request.body))
+        return (
+          body.req_0?.module === 'music.feedback.FeedbackBlack' &&
+          body.req_0.method === 'AddDislike'
+        )
+      })
+    )
+
+    const artists = fixture.call('music.business', {
+      operation: 'libraryCollections',
+      kind: 'artist',
+      filter: 'all',
+      page: { cursor: null, limit: 25 }
+    })
+    assert.equal(artists.status, 'ok', JSON.stringify(artists))
+    assert.equal(artists.data.data.items[0].reference.id, 'ArtistMID')
+    assert.equal(artists.data.data.items[0].name, 'Followed artist')
+  } finally {
+    fixture.instance.shutdown()
+  }
+})
+
+test('playlist writes create, edit, add, remove and delete owned playlists only', async () => {
+  const credential = await credentialFixture()
+  const fixture = await component({ credential })
+  try {
+    const enabled = { 'writes-enabled': true }
+    const created = fixture.call('music.business', {
+      operation: 'createPlaylist',
+      name: '新的歌单',
+      private: true
+    }, enabled)
+    assert.equal(created.status, 'ok', JSON.stringify(created))
+    assert.equal(created.data.type, 'write')
+    const addRequest = fixture.requests
+      .filter((request) => request.body.length)
+      .map((request) => JSON.parse(new TextDecoder().decode(request.body)))
+      .find((body) => body.req_0?.method === 'AddPlaylist')
+    assert.equal(addRequest.req_0.param.dirName, '新的歌单')
+    assert.equal(addRequest.req_0.param.dirShow, 2)
+
+    const updated = fixture.call('music.business', {
+      operation: 'updatePlaylist',
+      playlist: { source: 'qqmusic', kind: 'playlist', id: '9001' },
+      name: '改名歌单',
+      description: '新简介'
+    }, enabled)
+    assert.equal(updated.status, 'ok', JSON.stringify(updated))
+    const editRequest = fixture.requests
+      .filter((request) => request.body.length)
+      .map((request) => JSON.parse(new TextDecoder().decode(request.body)))
+      .find((body) => body.req_0?.method === 'EditPlaylist')
+    assert.equal(editRequest.req_0.param.mask, 95)
+    assert.equal(editRequest.req_0.param.dirNewName, '改名歌单')
+    assert.equal(editRequest.req_0.param.dirNewDesc, '新简介')
+
+    for (const add of [true, false]) {
+      const changed = fixture.call('music.business', {
+        operation: 'playlistTrack',
+        playlist: { source: 'qqmusic', kind: 'playlist', id: '9001' },
+        track: { source: 'qqmusic', kind: 'track', id: 'SongMID' },
+        add
+      }, enabled)
+      assert.equal(changed.status, 'ok', JSON.stringify(changed))
+    }
+    const trackWrites = fixture.requests
+      .filter((request) => request.body.length)
+      .map((request) => JSON.parse(new TextDecoder().decode(request.body)))
+      .filter(
+        (body) =>
+          body.req_0?.module === 'music.musicasset.PlaylistDetailWrite' &&
+          body.req_0.param.dirId === 50
+      )
+      .map((body) => body.req_0.method)
+    assert.deepEqual(trackWrites, ['AddSonglist', 'DelSonglist'])
+
+    const foreign = fixture.call('music.business', {
+      operation: 'playlistTrack',
+      playlist: { source: 'qqmusic', kind: 'playlist', id: '9999' },
+      track: { source: 'qqmusic', kind: 'track', id: 'SongMID' },
+      add: true
+    }, enabled)
+    assert.equal(foreign.status, 'error')
+    assert.equal(foreign.data.code, 'invalidData')
+
+    const removed = fixture.call('music.business', {
+      operation: 'deletePlaylist',
+      playlist: { source: 'qqmusic', kind: 'playlist', id: '9001' }
+    }, enabled)
+    assert.equal(removed.status, 'ok', JSON.stringify(removed))
+    const lists = fixture.call('music.business', {
+      operation: 'libraryCollections',
+      kind: 'playlist',
+      filter: 'created',
+      page: { cursor: null, limit: 25 }
+    })
+    assert.equal(lists.status, 'ok', JSON.stringify(lists))
+    assert.deepEqual(
+      lists.data.data.items.map((item) => item.reference.id),
+      ['123']
+    )
   } finally {
     fixture.instance.shutdown()
   }

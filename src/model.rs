@@ -209,23 +209,34 @@ pub fn track(value: &Value, unavailable: Option<&str>) -> Result<Value> {
     Ok(result)
 }
 fn published_at(value: &Value) -> Option<i64> {
-    let s = value.as_str()?;
-    let b = s.as_bytes();
-    if b.len() != 10
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !b
-            .iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-    {
+    if let Some(s) = value.as_str() {
+        let b = s.as_bytes();
+        if b.len() != 10
+            || b[4] != b'-'
+            || b[7] != b'-'
+            || !b
+                .iter()
+                .enumerate()
+                .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+        {
+            return None;
+        }
+        let year = s[..4].parse().ok()?;
+        let month = time::Month::try_from(s[5..7].parse::<u8>().ok()?).ok()?;
+        let day = s[8..].parse().ok()?;
+        let date = time::Date::from_calendar_date(year, month, day).ok()?;
+        return Some(date.midnight().assume_utc().unix_timestamp() * 1000);
+    }
+    let value = number(value)?;
+    if value <= 0.0 {
         return None;
     }
-    let year = s[..4].parse().ok()?;
-    let month = time::Month::try_from(s[5..7].parse::<u8>().ok()?).ok()?;
-    let day = s[8..].parse().ok()?;
-    let date = time::Date::from_calendar_date(year, month, day).ok()?;
-    Some(date.midnight().assume_utc().unix_timestamp() * 1000)
+    let milliseconds = if value < 10_000_000_000.0 {
+        value * 1000.0
+    } else {
+        value
+    };
+    (milliseconds <= 9_007_199_254_740_991.0).then_some(milliseconds.round() as i64)
 }
 pub fn entity(value: &Value, kind: &str) -> Result<Value> {
     let id = text(first(
@@ -263,8 +274,46 @@ pub fn entity(value: &Value, kind: &str) -> Result<Value> {
     } else {
         text(first(value, &["desc", "subtitle"]))
     };
+    let cover = if kind == "playlist" {
+        let flat = first(
+            value,
+            &["bigpicUrl", "picUrl", "logo", "cover", "picurl", "imgurl"],
+        );
+        let nested = first(
+            &value["cover"],
+            &["big_url", "medium_url", "default_url", "small_url"],
+        );
+        image_reference(if flat.is_object() { nested } else { flat })
+    } else {
+        artwork_reference(&id, kind)
+    };
+    let track_count = number(first(
+        value,
+        &[
+            "songnum",
+            "songNum",
+            "song_count",
+            "song_cnt",
+            "total_song_num",
+            "total_song",
+        ],
+    ))
+    .unwrap_or(0.0)
+    .max(0.0);
+    let play_count = number(first(
+        value,
+        &["listennum", "playCount", "play_count", "play_cnt"],
+    ))
+    .filter(|value| *value >= 0.0)
+    .map(json_number);
+    let published = first(value, &["publishDate", "publish_date", "aDate"]);
+    let published = if published.is_null() {
+        first(value, &["create_time", "createtime", "commit_time"])
+    } else {
+        published
+    };
     Ok(
-        json!({"reference":reference(kind,&id),"name":text(first(value,&["name","title","dirName","dissname","albumName","singerName","singer_name"])),"cover":if kind=="playlist"{image_reference(first(value,&["bigpicUrl","picUrl","logo","cover","picurl"]))}else{artwork_reference(&id,kind)},"subtitle":subtitle,"trackCount":json_number(number(first(value,&["songnum","songNum","song_count","total_song_num","total_song"])).unwrap_or(0.0).max(0.0)),"creator":value["ownerAccount"],"liked":false,"playCount":null,"publishedAt":published_at(first(value,&["publishDate","publish_date","aDate"])),"artists":credits(&value["singer"])}),
+        json!({"reference":reference(kind,&id),"name":text(first(value,&["name","title","dirName","dissname","albumName","singerName","singer_name","Name"])),"cover":cover,"subtitle":subtitle,"trackCount":json_number(track_count),"creator":value["ownerAccount"],"liked":value["liked"]==true || number(&value["fav"])==Some(1.0),"playCount":play_count,"publishedAt":published_at(published),"artists":credits(&value["singer"])}),
     )
 }
 pub struct Page {

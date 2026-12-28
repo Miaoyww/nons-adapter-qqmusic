@@ -135,6 +135,12 @@ impl Adapter {
             return Err(Error::new("permissionDenied", "transport.source"));
         }
         let request = &input["request"];
+        if is_write_request(method, request) && !writes_enabled(&input) {
+            return Err(Error::new(
+                "permissionDenied",
+                "configuration.writes-disabled",
+            ));
+        }
         match method {
             "music.prepare-login" => {
                 self.auth.prepare_login(host, request)?;
@@ -148,4 +154,26 @@ impl Adapter {
             _ => Err(Error::new("unsupported", "transport.method")),
         }
     }
+}
+
+fn writes_enabled(input: &Value) -> bool {
+    input
+        .pointer("/configuration/writes-enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn is_write_request(method: &str, request: &Value) -> bool {
+    method == "music.business"
+        && matches!(
+            request["operation"].as_str(),
+            Some(
+                "setFavorite"
+                    | "createPlaylist"
+                    | "updatePlaylist"
+                    | "deletePlaylist"
+                    | "playlistTrack"
+                    | "dislike"
+            )
+        )
 }

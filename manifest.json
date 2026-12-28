@@ -1,5 +1,5 @@
 {
-  "version": "1.1.1",
+  "version": "1.2.0",
   "authors": [{ "name": "Miaoyww" }],
   "repository": "https://github.com/Miaoyww/nons-adapter-qqmusic",
   "descriptor": {
@@ -11,8 +11,31 @@
       { "id": "qq", "label": "QQ 扫码" },
       { "id": "wechat", "label": "微信扫码" }
     ],
-    "capabilities": ["search", "browse", "account", "userLibrary", "favoritesRead"],
+    "capabilities": [
+      "search",
+      "browse",
+      "account",
+      "userLibrary",
+      "favorites",
+      "playlistWrite",
+      "recommendations",
+      "privateFm"
+    ],
     "shareLinkTemplates": {}
+  },
+  "settings": {
+    "version": 1,
+    "fields": [
+      {
+        "key": "writes-enabled",
+        "title": "启用账号写入",
+        "description": "允许收藏歌曲、创建或编辑歌单、删除歌单、增删歌单曲目和标记不喜欢。默认关闭；关闭时所有账号写操作都会被拒绝。",
+        "schema": { "type": "boolean" },
+        "default": false,
+        "apply": "live",
+        "editor": { "kind": "switch", "options": [] }
+      }
+    ]
   },
   "permissions": {
     "system": true,

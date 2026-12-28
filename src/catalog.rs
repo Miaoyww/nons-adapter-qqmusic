@@ -19,6 +19,146 @@ const MUSICU: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const MUSICS: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
 const SEARCH_BACKOFF_KEY: &str = "search-backoff";
 const SEARCH_BACKOFF_MS: u64 = 30_000;
+const WEB_REFERER: &str = "https://y.qq.com/";
+const DAILY_DIR_ID: u64 = 202;
+const LIKED_DIR_ID: u64 = 201;
+const FIRST_USER_DIR_ID: u64 = 200;
+struct PlaylistCategory {
+    id: u64,
+    name: String,
+    group: String,
+}
+
+fn html_text(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_owned()
+}
+
+fn cgi_json(host: &impl Host, url: &str, stage: &str) -> Result<Value> {
+    let response = host.http(
+        "GET",
+        url,
+        vec![
+            ("Referer".into(), WEB_REFERER.into()),
+            ("User-Agent".into(), "Mozilla/5.0".into()),
+        ],
+        Vec::new(),
+        true,
+        0,
+    )?;
+    if !(200..300).contains(&response.status) {
+        return Err(Error::new(
+            if response.status == 429 {
+                "rateLimited"
+            } else {
+                "network"
+            },
+            stage,
+        ));
+    }
+    let value: Value =
+        serde_json::from_slice(&response.body).map_err(|_| Error::new("invalidData", stage))?;
+    let code = safe_integer(&value["code"]).ok_or_else(|| Error::new("invalidData", stage))?;
+    if code != 0 {
+        return Err(Error::new("sourceUnavailable", stage));
+    }
+    if let Some(subcode) = value.get("subcode").and_then(safe_integer) {
+        if subcode != 0 {
+            return Err(Error::new("sourceUnavailable", stage));
+        }
+    }
+    Ok(value)
+}
+
+fn playlist_categories(host: &impl Host) -> Result<Vec<PlaylistCategory>> {
+    let value = cgi_json(
+        host,
+        "https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_tag_conf.fcg?format=json&outCharset=utf-8",
+        "discovery.categories",
+    )?;
+    let groups = value["data"]["categories"]
+        .as_array()
+        .ok_or_else(|| Error::new("invalidData", "discovery.categories"))?;
+    let mut result = Vec::new();
+    for group in groups {
+        let group_name = html_text(&text(&group["categoryGroupName"]));
+        for item in items(&group["items"]) {
+            let Some(id) = positive_id(&item["categoryId"]) else {
+                continue;
+            };
+            let name = html_text(&text(&item["categoryName"]));
+            if group_name.is_empty() || name.is_empty() {
+                continue;
+            }
+            result.push(PlaylistCategory {
+                id,
+                name,
+                group: group_name.clone(),
+            });
+            if result.len() == 300 {
+                return Ok(result);
+            }
+        }
+    }
+    if result.is_empty() {
+        return Err(Error::new("invalidData", "discovery.categories"));
+    }
+    Ok(result)
+}
+
+fn entities_page(
+    values: &[Value],
+    kind: &str,
+    state: &Page,
+    total: Option<f64>,
+    more: Option<bool>,
+) -> Result<Value> {
+    let mut result = Vec::new();
+    for value in values.iter().take(state.limit) {
+        match entity(value, kind) {
+            Ok(value) => result.push(value),
+            Err(error) if error.stage == "entity.id" => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !values.is_empty() && result.is_empty() {
+        return Err(Error::new("invalidData", "discovery.entities"));
+    }
+    let has_more = more
+        .or_else(|| total.map(|total| ((state.offset + result.len()) as f64) < total))
+        .unwrap_or(result.len() == state.limit);
+    let cursor = if has_more && !result.is_empty() {
+        Some(
+            json!({
+                "offset": state.offset + result.len(),
+                "limit": state.limit,
+                "scope": state.scope
+            })
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    Ok(json!({
+        "type": "entities",
+        "data": {"items": result, "nextCursor": cursor}
+    }))
+}
+
+fn session_music_id(credential: &Value) -> String {
+    ["str_musicid", "musicid"]
+        .into_iter()
+        .map(|key| text(&credential[key]))
+        .find(|value| !value.is_empty() && value != "0")
+        .unwrap_or_default()
+}
 
 fn search_id(host: &impl Host) -> Result<String> {
     let bytes = host.random(16)?;
@@ -463,6 +603,600 @@ fn entities_response(
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"type":"entities","data":page_result(items,state,count)}))
 }
+
+fn recommended_playlists(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let section = request["section"].as_str().unwrap_or("");
+    if !matches!(section, "recommended" | "square") {
+        return Err(Error::new("invalidData", "discovery.section"));
+    }
+    let category = request["category"].as_str().unwrap_or("").trim();
+    let order = request["order"].as_str().unwrap_or("hot");
+    if category.chars().count() > 64 || !matches!(order, "hot" | "new" | "") {
+        return Err(Error::new("invalidData", "discovery.filter"));
+    }
+    let state = page_state(
+        &request["page"],
+        json!(["discovery", section, category, order]).to_string(),
+    )?;
+    if section == "recommended" {
+        let authenticated = auth.session(host)?.is_some();
+        let data = rpc(
+            host,
+            auth,
+            "music.playlist.PlaylistSquare",
+            "GetRecommendFeed",
+            json!({"From": state.offset, "Size": state.limit}),
+            authenticated,
+        )?;
+        let list = data["List"]
+            .as_array()
+            .ok_or_else(|| Error::new("invalidData", "discovery.recommended"))?;
+        let values = list
+            .iter()
+            .filter_map(|entry| entry["Playlist"]["basic"].as_object().cloned())
+            .map(Value::Object)
+            .collect::<Vec<_>>();
+        return entities_page(
+            &values,
+            "playlist",
+            &state,
+            None,
+            Some(data["HasMore"] == true || list.len() >= state.limit),
+        );
+    }
+    let categories = playlist_categories(host)?;
+    let selected = if category.is_empty() || category == "全部" {
+        10_000_000
+    } else {
+        categories
+            .iter()
+            .find(|item| item.name == category)
+            .map(|item| item.id)
+            .ok_or_else(|| Error::new("invalidData", "discovery.category"))?
+    };
+    let sort = if order == "new" { 2 } else { 3 };
+    let end = state
+        .offset
+        .checked_add(state.limit.saturating_sub(1))
+        .ok_or_else(|| Error::new("invalidData", "discovery.page"))?;
+    let mut url = url::Url::parse("https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg")
+        .map_err(|_| Error::new("invalidData", "discovery.url"))?;
+    url.query_pairs_mut().extend_pairs([
+        ("format", "json".to_owned()),
+        ("outCharset", "utf-8".to_owned()),
+        ("picmid", "1".to_owned()),
+        ("categoryId", selected.to_string()),
+        ("sortId", sort.to_string()),
+        ("sin", state.offset.to_string()),
+        ("ein", end.to_string()),
+        ("g_tk", "5381".to_owned()),
+        ("loginUin", "0".to_owned()),
+        ("hostUin", "0".to_owned()),
+        ("inCharset", "utf8".to_owned()),
+        ("notice", "0".to_owned()),
+        ("platform", "yqq.json".to_owned()),
+        ("needNewCode", "0".to_owned()),
+    ]);
+    let value = cgi_json(host, url.as_str(), "discovery.square")?;
+    let values = items(&value["data"]["list"]);
+    let count = total(&value["data"]["sum"]);
+    entities_page(&values, "playlist", &state, count, None)
+}
+
+fn radar_songs(host: &impl Host, auth: &mut Auth, page: u64) -> Result<(Vec<Value>, bool)> {
+    let data = rpc(
+        host,
+        auth,
+        "music.recommend.TrackRelationServer",
+        "GetRadarSong",
+        json!({"Page": page, "ReqType": 0, "FavSongs": [], "EntranceSongs": []}),
+        true,
+    )?;
+    let entries = data["VecSongs"]
+        .as_array()
+        .ok_or_else(|| Error::new("invalidData", "discovery.radar"))?;
+    let songs = entries
+        .iter()
+        .filter_map(|entry| entry["Track"].as_object().cloned())
+        .map(Value::Object)
+        .filter(|value| !text(&value["mid"]).is_empty())
+        .collect::<Vec<_>>();
+    if !entries.is_empty() && songs.is_empty() {
+        return Err(Error::new("invalidData", "discovery.radar"));
+    }
+    Ok((songs, data["HasMore"] == true))
+}
+
+fn radar_entity(host: &impl Host, auth: &mut Auth) -> Result<Value> {
+    let (songs, _) = radar_songs(host, auth, 1)?;
+    let cover = songs
+        .first()
+        .map(|value| track(value, None))
+        .transpose()?
+        .map(|value| value["cover"].clone())
+        .unwrap_or_else(empty_cover);
+    Ok(json!({
+        "reference": reference("playlist", "radar"),
+        "name": "私人雷达",
+        "cover": cover,
+        "subtitle": "根据你的音乐口味",
+        "trackCount": songs.len(),
+        "creator": null,
+        "liked": false,
+        "playCount": null,
+        "publishedAt": null,
+        "artists": []
+    }))
+}
+
+fn static_tracks_response(host: &impl Host, auth: &mut Auth, values: &[Value]) -> Result<Value> {
+    let state = Page {
+        offset: 0,
+        limit: values.len().max(1),
+        scope: String::new(),
+    };
+    tracks_response(
+        host,
+        auth,
+        values,
+        &state,
+        Some(values.len() as f64),
+        Value::Null,
+    )
+}
+
+fn fm_state_key(credential: &Value) -> String {
+    format!("fm-page:{}", session_music_id(credential))
+}
+
+fn next_fm_page(host: &impl Host, credential: &Value) -> Result<u64> {
+    let key = fm_state_key(credential);
+    match host.state_get(&key) {
+        Ok(Some(value)) => Ok(value
+            .parse::<u64>()
+            .ok()
+            .filter(|page| (1..=100).contains(page))
+            .unwrap_or(1)),
+        Ok(None) => Ok(1),
+        Err(error) => {
+            host.diagnostic("discovery.fm-page", "StateRead", &error.code);
+            Ok(1)
+        }
+    }
+}
+
+fn store_fm_page(host: &impl Host, credential: &Value, page: u64, more: bool) {
+    let next = if more && page < 100 { page + 1 } else { 1 };
+    if let Err(error) = host.state_set(&fm_state_key(credential), &next.to_string()) {
+        host.diagnostic("discovery.fm-page", "StateWrite", &error.code);
+    }
+}
+
+fn recommended_tracks(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    match request["kind"].as_str().unwrap_or("") {
+        "daily" => {
+            let data = rpc(
+                host,
+                auth,
+                "music.srfDissInfo.aiDissInfo",
+                "uniform_get_Dissinfo",
+                json!({"dirid": DAILY_DIR_ID, "optype": 3, "tag": 1, "userinfo": 0, "pic_dpi": 300}),
+                true,
+            )?;
+            let values = items(&data["songlist"]);
+            static_tracks_response(host, auth, &values)
+        }
+        "fm" => {
+            let session = auth
+                .session(host)?
+                .ok_or_else(|| Error::new("unauthenticated", "discovery.fm-session"))?;
+            let credential = session["credential"].clone();
+            let page = next_fm_page(host, &credential)?;
+            let (values, more) = radar_songs(host, auth, page)?;
+            store_fm_page(host, &credential, page, more);
+            static_tracks_response(host, auth, &values)
+        }
+        _ => Err(Error::new("invalidData", "discovery.tracks-kind")),
+    }
+}
+
+fn song_write_identity(
+    host: &impl Host,
+    auth: &mut Auth,
+    reference: &Value,
+) -> Result<(u64, String)> {
+    let id = check_reference(reference, "track")?;
+    let detail = song(host, auth, id)?;
+    let numeric =
+        positive_id(&detail["id"]).ok_or_else(|| Error::new("invalidData", "write.song-id"))?;
+    let mid = text(&detail["mid"]);
+    if !alphanumeric(&mid) {
+        return Err(Error::new("invalidData", "write.song-mid"));
+    }
+    if safe_integer(&detail["type"]).unwrap_or(0) != 0 {
+        return Err(Error::new("unsupported", "write.song-type"));
+    }
+    Ok((numeric, mid))
+}
+
+fn write_result(data: &Value, stage: &str) -> Result<Value> {
+    if safe_integer(&data["retCode"]) != Some(0) {
+        return Err(Error::new("sourceUnavailable", stage));
+    }
+    data["result"]
+        .as_object()
+        .cloned()
+        .map(Value::Object)
+        .ok_or_else(|| Error::new("invalidData", stage))
+}
+
+fn write_impact(entities: Vec<Value>) -> Value {
+    json!({
+        "type": "write",
+        "data": {
+            "operations": [
+                "favorites",
+                "librarySummary",
+                "libraryCollections",
+                "tracks",
+                "detail",
+                "recommendedPlaylists",
+                "recommendedTracks"
+            ],
+            "entities": entities
+        }
+    })
+}
+
+fn owned_playlists(host: &impl Host, auth: &mut Auth) -> Result<(String, Vec<Value>)> {
+    let session = auth
+        .session(host)?
+        .ok_or_else(|| Error::new("unauthenticated", "playlist.session"))?;
+    let credential = &session["credential"];
+    let uin = session_music_id(credential);
+    if uin.is_empty() {
+        return Err(Error::new("invalidData", "playlist.account"));
+    }
+    let created = rpc(
+        host,
+        auth,
+        "music.musicasset.PlaylistBaseRead",
+        "GetPlaylistByUin",
+        json!({"uin": uin}),
+        true,
+    )?;
+    Ok((uin, items(&created["v_playlist"])))
+}
+
+fn owned_playlist_dir(host: &impl Host, auth: &mut Auth, playlist_id: &str) -> Result<(u64, u64)> {
+    let tid = playlist_id
+        .parse::<u64>()
+        .ok()
+        .filter(|value| (1..=9_007_199_254_740_991).contains(value))
+        .ok_or_else(|| Error::new("invalidData", "playlist.id"))?;
+    let (uin, playlists) = owned_playlists(host, auth)?;
+    let matched = playlists
+        .into_iter()
+        .filter(|value| positive_id(first(value, &["tid", "dissid", "disstid"])) == Some(tid))
+        .collect::<Vec<_>>();
+    if matched.len() != 1 {
+        return Err(Error::new("invalidData", "playlist.ownership"));
+    }
+    let entry = &matched[0];
+    let dir = positive_id(first(entry, &["dirId", "dirid"]))
+        .filter(|dir| *dir < FIRST_USER_DIR_ID)
+        .ok_or_else(|| Error::new("invalidData", "playlist.ordinary-dir"))?;
+    if safe_integer(&entry["dirType"]).is_some_and(|kind| kind != 0) {
+        return Err(Error::new("invalidData", "playlist.dir-type"));
+    }
+    if !entry["uin"].is_null() && text(&entry["uin"]) != uin {
+        return Err(Error::new("invalidData", "playlist.owner"));
+    }
+    Ok((dir, tid))
+}
+
+fn set_favorite(
+    host: &impl Host,
+    auth: &mut Auth,
+    track_reference: &Value,
+    liked: bool,
+) -> Result<Value> {
+    let (song_id, mid) = song_write_identity(host, auth, track_reference)?;
+    let read = rpc(
+        host,
+        auth,
+        "music.musicasset.SongFavRead",
+        "IsSongFanByMid",
+        json!({"v_songMid": [mid]}),
+        true,
+    )?;
+    let before = read["m_fan"][&mid]
+        .as_bool()
+        .ok_or_else(|| Error::new("invalidData", "favorite.status"))?;
+    if before != liked {
+        let data = rpc(
+            host,
+            auth,
+            "music.musicasset.PlaylistDetailWrite",
+            if liked { "AddSonglist" } else { "DelSonglist" },
+            json!({"dirId": LIKED_DIR_ID, "v_songInfo": [{"songId": song_id, "songType": 0}]}),
+            true,
+        )?;
+        let result = write_result(&data, "favorite.write")?;
+        let dir = positive_id(&result["dirId"]).unwrap_or(0);
+        let tid = text(&result["tid"]);
+        let accepted = (dir == LIKED_DIR_ID && positive_id(&result["tid"]).is_some())
+            || (dir == 0 && (tid == "0" || tid.is_empty()));
+        if !accepted {
+            return Err(Error::new("invalidData", "favorite.write-result"));
+        }
+        let verified = rpc(
+            host,
+            auth,
+            "music.musicasset.SongFavRead",
+            "IsSongFanByMid",
+            json!({"v_songMid": [mid]}),
+            true,
+        )?;
+        if verified["m_fan"][&mid].as_bool() != Some(liked) {
+            return Err(Error::new("sourceUnavailable", "favorite.verify"));
+        }
+    }
+    Ok(write_impact(vec![track_reference.clone()]))
+}
+
+fn favorite_refs(host: &impl Host, auth: &mut Auth) -> Result<Value> {
+    let mut offset = 0usize;
+    let mut references = Vec::new();
+    let mut seen = HashSet::new();
+    for _ in 0..1_000 {
+        let data = auth.liked_songs(host, offset, 100)?;
+        let page = items(&data["songlist"]);
+        let count = page.len();
+        for value in page {
+            let reference = match track(&value, None) {
+                Ok(track) => track["reference"].clone(),
+                Err(error) if error.stage == "track.mid" => {
+                    let Some(id) = positive_id(first(&value, &["id", "songid"])) else {
+                        return Err(error);
+                    };
+                    reference("track", &format!("id:{id}"))
+                }
+                Err(error) => return Err(error),
+            };
+            let id = text(&reference["id"]);
+            if seen.insert(id) {
+                references.push(reference);
+                if references.len() == 100_000 {
+                    return Ok(json!({"type": "favorites", "data": references}));
+                }
+            }
+        }
+        offset = offset.saturating_add(count);
+        let total = number(&data["total_song_num"]).unwrap_or(count as f64);
+        if count == 0 || (offset as f64) >= total {
+            break;
+        }
+    }
+    Ok(json!({"type": "favorites", "data": references}))
+}
+
+fn create_playlist(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let name = request["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count() > 20 || name.chars().any(|value| value.is_control())
+    {
+        return Err(Error::new("invalidData", "playlist.name"));
+    }
+    let private = request["private"] == true;
+    let data = rpc(
+        host,
+        auth,
+        "music.musicasset.PlaylistBaseWrite",
+        "AddPlaylist",
+        json!({
+            "dirName": name,
+            "dirDesc": "",
+            "dirPicUrl": "",
+            "taglist": "",
+            "dirShow": if private { 2 } else { 1 }
+        }),
+        true,
+    )?;
+    let result = write_result(&data, "playlist.create")?;
+    if positive_id(&result["tid"]).is_none() {
+        return Err(Error::new("invalidData", "playlist.created-tid"));
+    }
+    let tid = positive_id(&result["tid"]).unwrap();
+    let dir = positive_id(&result["dirId"])
+        .filter(|value| *value < FIRST_USER_DIR_ID)
+        .ok_or_else(|| Error::new("invalidData", "playlist.created-dir"))?;
+    let (_, playlists) = owned_playlists(host, auth)?;
+    if !playlists.iter().any(|item| {
+        positive_id(first(item, &["tid", "dissid", "disstid"])) == Some(tid)
+            && positive_id(first(item, &["dirId", "dirid"])) == Some(dir)
+    }) {
+        return Err(Error::new("sourceUnavailable", "playlist.create-verify"));
+    }
+    Ok(write_impact(Vec::new()))
+}
+
+fn update_playlist(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let playlist = request["playlist"].clone();
+    let id = check_reference(&playlist, "playlist")?;
+    let name = request["name"].as_str().unwrap_or("").trim();
+    let description = request["description"].as_str().unwrap_or("");
+    if name.is_empty()
+        || name.chars().count() > 20
+        || name.chars().any(|value| value.is_control())
+        || description.chars().count() > 1000
+        || description
+            .chars()
+            .any(|value| value.is_control() && value != '\n')
+    {
+        return Err(Error::new("invalidData", "playlist.edit"));
+    }
+    let (dir, tid) = owned_playlist_dir(host, auth, id)?;
+    let detail = rpc(
+        host,
+        auth,
+        "music.srfDissInfo.aiDissInfo",
+        "uniform_get_Dissinfo",
+        json!({"dirid": dir, "optype": 3, "tag": 1, "userinfo": 0, "pic_dpi": 300}),
+        true,
+    )?;
+    let info = &detail["dirinfo"];
+    if positive_id(&info["dirid"]) != Some(dir)
+        || !info["title"].is_string()
+        || !info["desc"].is_string()
+        || !info["picurl"].is_string()
+    {
+        return Err(Error::new("invalidData", "playlist.edit-read"));
+    }
+    let picurl2 = info["picurl2"].as_str().unwrap_or("");
+    let dir_show = safe_integer(&info["dir_show"]).filter(|value| matches!(value, 1 | 2));
+    let tags = info["tag"].as_array().filter(|values| values.len() <= 3);
+    let (Some(dir_show), Some(tags)) = (dir_show, tags) else {
+        return Err(Error::new("invalidData", "playlist.edit-read"));
+    };
+    if !picurl2.is_empty() {
+        return Err(Error::new("unsupported", "playlist.second-cover"));
+    }
+    let before_picurl = info["picurl"].clone();
+    let tags = tags
+        .iter()
+        .map(|tag| positive_id(&tag["id"]))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::new("invalidData", "playlist.edit-read"))?
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let data = rpc(
+        host,
+        auth,
+        "music.musicasset.PlaylistBaseWrite",
+        "EditPlaylist",
+        json!({
+            "dirId": dir,
+            "mask": 95,
+            "dirNewName": name,
+            "dirNewDesc": description,
+            "dirNewPicUrl": info["picurl"],
+            "dirNewPicUrl2": "",
+            "dirNewtaglist": tags,
+            "dirShow": dir_show
+        }),
+        true,
+    )?;
+    let result = write_result(&data, "playlist.edit")?;
+    if positive_id(&result["dirId"]) != Some(dir) || positive_id(&result["tid"]) != Some(tid) {
+        return Err(Error::new("invalidData", "playlist.edit-result"));
+    }
+    let after = rpc(
+        host,
+        auth,
+        "music.srfDissInfo.aiDissInfo",
+        "uniform_get_Dissinfo",
+        json!({"dirid": dir, "optype": 3, "tag": 1, "userinfo": 0, "pic_dpi": 300}),
+        true,
+    )?;
+    let after = &after["dirinfo"];
+    let after_tags = after["tag"]
+        .as_array()
+        .and_then(|tags| {
+            tags.iter()
+                .map(|tag| positive_id(&tag["id"]))
+                .collect::<Option<Vec<_>>>()
+        })
+        .map(|tags| {
+            tags.into_iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+    if positive_id(&after["dirid"]) != Some(dir)
+        || text(&after["title"]) != name
+        || text(&after["desc"]) != description
+        || after["picurl"] != before_picurl
+        || safe_integer(&after["dir_show"]) != Some(dir_show)
+        || after_tags.as_deref() != Some(tags.as_str())
+    {
+        return Err(Error::new("sourceUnavailable", "playlist.edit-verify"));
+    }
+    Ok(write_impact(vec![playlist]))
+}
+
+fn delete_playlist(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let playlist = request["playlist"].clone();
+    let id = check_reference(&playlist, "playlist")?;
+    let (dir, tid) = owned_playlist_dir(host, auth, id)?;
+    let data = rpc(
+        host,
+        auth,
+        "music.musicasset.PlaylistBaseWrite",
+        "DelPlaylist",
+        json!({"dirId": dir}),
+        true,
+    )?;
+    let result = write_result(&data, "playlist.delete")?;
+    if positive_id(&result["dirId"]) != Some(dir) || positive_id(&result["tid"]) != Some(tid) {
+        return Err(Error::new("invalidData", "playlist.delete-result"));
+    }
+    let (_, playlists) = owned_playlists(host, auth)?;
+    if playlists.iter().any(|item| {
+        positive_id(first(item, &["tid", "dissid", "disstid"])) == Some(tid)
+            || positive_id(first(item, &["dirId", "dirid"])) == Some(dir)
+    }) {
+        return Err(Error::new("sourceUnavailable", "playlist.delete-verify"));
+    }
+    Ok(write_impact(vec![playlist]))
+}
+
+fn playlist_track(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let playlist = request["playlist"].clone();
+    let track_reference = request["track"].clone();
+    let add = request["add"] == true;
+    let playlist_id = check_reference(&playlist, "playlist")?;
+    if playlist_id == "liked" {
+        return set_favorite(host, auth, &track_reference, add);
+    }
+    let (dir, tid) = owned_playlist_dir(host, auth, playlist_id)?;
+    let (song_id, _) = song_write_identity(host, auth, &track_reference)?;
+    let data = rpc(
+        host,
+        auth,
+        "music.musicasset.PlaylistDetailWrite",
+        if add { "AddSonglist" } else { "DelSonglist" },
+        json!({"dirId": dir, "v_songInfo": [{"songId": song_id, "songType": 0}]}),
+        true,
+    )?;
+    let result = write_result(&data, "playlist.track-write")?;
+    let result_dir = positive_id(&result["dirId"]).unwrap_or(0);
+    let result_tid = text(&result["tid"]);
+    let accepted = (result_dir == dir && positive_id(&result["tid"]) == Some(tid))
+        || (result_dir == 0 && (result_tid == "0" || result_tid.is_empty()));
+    if !accepted {
+        return Err(Error::new("invalidData", "playlist.track-write-result"));
+    }
+    Ok(write_impact(vec![playlist, track_reference]))
+}
+
+fn dislike_track(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
+    let track_reference = request["track"].clone();
+    let (song_id, _) = song_write_identity(host, auth, &track_reference)?;
+    let data = rpc(
+        host,
+        auth,
+        "music.feedback.FeedbackBlack",
+        "AddDislike",
+        json!({"Songs": [{"ID": song_id.to_string()}]}),
+        true,
+    )?;
+    if safe_integer(&data["Retcode"]) != Some(0) {
+        return Err(Error::new("sourceUnavailable", "discovery.dislike"));
+    }
+    Ok(write_impact(vec![track_reference]))
+}
 pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Value> {
     let operation = request["operation"].as_str().unwrap_or("");
     let kind = request["kind"].as_str().unwrap_or("");
@@ -495,6 +1229,25 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
             entities_response(&values, kind, &state, count)
         };
     }
+    if operation == "recommendedPlaylists" {
+        return recommended_playlists(host, auth, request);
+    }
+    if operation == "categories" {
+        let categories = playlist_categories(host)?;
+        return Ok(json!({
+            "type": "categories",
+            "data": categories
+                .into_iter()
+                .map(|item| json!({"name": item.name, "group": item.group}))
+                .collect::<Vec<_>>()
+        }));
+    }
+    if operation == "radar" {
+        return Ok(json!({"type": "entity", "data": radar_entity(host, auth)?}));
+    }
+    if operation == "recommendedTracks" {
+        return recommended_tracks(host, auth, request);
+    }
     if operation == "trackInformation" {
         let v = read_track(host, auth, &request["track"])?;
         return Ok(
@@ -505,6 +1258,13 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
     if operation == "tracks" && entity_kind == "playlist" {
         let id = check_reference(&request["entity"], "playlist")?;
         let state = page_state(&request["page"], json!(["playlist", id]).to_string())?;
+        if id == "radar" {
+            if state.offset != 0 {
+                return Err(Error::new("invalidData", "playlist.radar-cursor"));
+            }
+            let (songs, _) = radar_songs(host, auth, 1)?;
+            return static_tracks_response(host, auth, &songs);
+        }
         let p = playlist(host, auth, id, &state)?;
         return tracks_response(host, auth, &p.tracks, &state, p.total, p.description);
     }
@@ -578,6 +1338,24 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
     if operation == "detail" && entity_kind == "playlist" {
         let id = check_reference(&request["entity"], "playlist")?;
         let state = page_state(&json!({"limit":1}), json!(["playlist", id]).to_string())?;
+        if id == "radar" {
+            let item = json!({
+                "reference": reference("playlist", "radar"),
+                "name": "私人雷达",
+                "cover": empty_cover(),
+                "subtitle": "根据你的音乐口味",
+                "trackCount": 10,
+                "creator": null,
+                "liked": false,
+                "playCount": null,
+                "publishedAt": null,
+                "artists": []
+            });
+            return Ok(json!({
+                "type": "detail",
+                "data": {"item": item, "description": null, "albumCount": null}
+            }));
+        }
         let p = playlist(host, auth, id, &state)?;
         return Ok(
             json!({"type":"detail","data":{"item":entity(&merge(&p.data,&json!({"disstid":id})),"playlist")?,"description":p.data["desc"],"albumCount":null}}),
@@ -619,6 +1397,9 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
         return Ok(
             json!({"type":"summary","data":{"account":account_record(&profile,&session["credential"] )?,"likedPlaylist":playlist,"likedTracks":tracks,"likedError":error}}),
         );
+    }
+    if operation == "favorites" {
+        return favorite_refs(host, auth);
     }
     if operation == "favoritesPage" {
         let state = page_state(&request["page"], json!(["playlist", "liked"]).to_string())?;
@@ -664,6 +1445,65 @@ pub fn business(host: &impl Host, auth: &mut Auth, request: &Value) -> Result<Va
                 .collect::<Vec<_>>();
             return entities_response(&selected, "playlist", &state, Some(count as f64));
         }
+        if kind == "artist" {
+            let encrypted = text(&session["credential"]["encryptUin"]);
+            if encrypted.is_empty() {
+                return Err(Error::new("invalidData", "library.encrypted-uin"));
+            }
+            let data = rpc(
+                host,
+                auth,
+                "music.concern.RelationList",
+                "GetFollowSingerList",
+                json!({
+                    "HostUin": encrypted,
+                    "MID": "",
+                    "From": state.offset,
+                    "Size": state.limit,
+                    "FromPos": ""
+                }),
+                true,
+            )?;
+            let values = items(&data["List"])
+                .into_iter()
+                .filter_map(|item| {
+                    let mid = text(&item["MID"]);
+                    let name = text(&item["Name"]);
+                    (!mid.is_empty() && !name.is_empty()).then(|| {
+                        json!({
+                            "mid": mid,
+                            "name": name,
+                            "desc": text(&item["Desc"])
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            return entities_page(
+                &values,
+                "artist",
+                &state,
+                total(&data["Total"]),
+                Some(data["HasMore"] == true),
+            );
+        }
+    }
+    if operation == "setFavorite" {
+        return set_favorite(host, auth, &request["track"], request["liked"] == true);
+    }
+    if operation == "createPlaylist" {
+        return create_playlist(host, auth, request);
+    }
+    if operation == "updatePlaylist" {
+        return update_playlist(host, auth, request);
+    }
+    if operation == "deletePlaylist" {
+        return delete_playlist(host, auth, request);
+    }
+    if operation == "playlistTrack" {
+        return playlist_track(host, auth, request);
+    }
+    if operation == "dislike" {
+        return dislike_track(host, auth, request);
     }
     Err(Error::new("unsupported", "catalog.validation"))
 }
